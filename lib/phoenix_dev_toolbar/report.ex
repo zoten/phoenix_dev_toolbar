@@ -244,12 +244,12 @@ defmodule PhoenixDevToolbar.Report do
           count: pos_integer()
         }
 
-  @typedoc "A failure: a request exception, a failed callback or render, a failed query. Request, LiveView and Ecto errors carry a formatted stacktrace in call order (LiveView: cut after the last host frame plus one, ADR 07). `stack_args`, parallel to `stacktrace` (the call arguments of a frame, redacted and bounded), is present only when the developer set `stack_args: [agents: true]` (ADR 03)."
+  @typedoc "A failure: a request exception, a failed callback or render, a failed query, a span that raised (`source: :telemetry`, from the opt-in Telemetry plugin, ADR 18). Request, LiveView and Ecto errors carry a formatted stacktrace in call order (LiveView: cut after the last host frame plus one, ADR 07). `stack_args`, parallel to `stacktrace` (the call arguments of a frame, redacted and bounded), is present only when the developer set `stack_args: [agents: true]` (ADR 03)."
   @type error :: %{
           required(:sid) => sid(),
           required(:seq) => pos_integer(),
           required(:at) => DateTime.t(),
-          required(:source) => :request | :live_view | :ecto,
+          required(:source) => :request | :live_view | :ecto | :telemetry,
           required(:message) => String.t(),
           required(:origin) => String.t() | nil,
           required(:stacktrace) => [String.t()],
@@ -290,7 +290,7 @@ defmodule PhoenixDevToolbar.Report do
   @type error_brief :: %{
           seq: pos_integer(),
           sid: sid(),
-          source: :request | :live_view | :ecto,
+          source: :request | :live_view | :ecto | :telemetry,
           message: String.t(),
           origin: String.t() | nil
         }
@@ -299,7 +299,7 @@ defmodule PhoenixDevToolbar.Report do
   @type recent_error :: %{
           seq: pos_integer(),
           sid: sid(),
-          source: :request | :live_view | :ecto,
+          source: :request | :live_view | :ecto | :telemetry,
           message: String.t(),
           origin: String.t() | nil,
           at: DateTime.t(),
@@ -319,6 +319,39 @@ defmodule PhoenixDevToolbar.Report do
           | {:label, String.t()}
           | {:limit, non_neg_integer() | nil}
           | {:since, sid() | DateTime.t()}
+
+  @typedoc """
+  An event the opt-in Telemetry plugin recorded (ADR 18). `name` is the event
+  name joined with dots; `kind` is `:span` (a `:stop`, with `duration_us`),
+  `:exception` (with `error` and `stacktrace`) or `:point` (a plain event).
+  `measurements` keeps numbers only; `metadata` values are inspected,
+  truncated and redacted strings.
+  """
+  @type telemetry_event :: %{
+          sid: sid(),
+          seq: pos_integer(),
+          span: non_neg_integer() | nil,
+          at: DateTime.t(),
+          name: String.t(),
+          kind: :span | :exception | :point,
+          duration_us: non_neg_integer() | nil,
+          measurements: %{atom() => number()},
+          metadata: %{(atom() | String.t()) => String.t()},
+          error: String.t() | nil,
+          stacktrace: [String.t()]
+        }
+
+  @typedoc "One event name in `summary/2`'s `telemetry.by_name`."
+  @type telemetry_tally :: %{
+          name: String.t(),
+          count: pos_integer(),
+          total_us: non_neg_integer(),
+          errors: non_neg_integer()
+        }
+
+  @typedoc "An option of `telemetry/2`."
+  @type telemetry_opt ::
+          {:children, boolean()} | {:name, String.t()} | {:kind, :span | :exception | :point}
 
   @typedoc "An option of `callbacks/2`."
   @type callbacks_opt ::
@@ -403,7 +436,9 @@ defmodule PhoenixDevToolbar.Report do
   LiveView sessions that no callback or render owns (usually `handle_info` or
   PubSub reloads), with its top #{@unattributed_origins} `origins` by time.
   `callbacks.heaviest` is the real callback with the most counted (noise free)
-  queries (tie: more query time), nil when none ran a query.
+  queries (tie: more query time), nil when none ran a query. `telemetry`
+  counts the events of the opt-in Telemetry plugin (ADR 18), zero when it is
+  not attached, with its top #{@slowest} names by time in `by_name`.
   """
   @type summary :: %{
           sids: [sid()],
@@ -431,6 +466,11 @@ defmodule PhoenixDevToolbar.Report do
             heaviest: heaviest_callback() | nil
           },
           renders: %{count: non_neg_integer(), total_us: non_neg_integer()},
+          telemetry: %{
+            count: non_neg_integer(),
+            errors: non_neg_integer(),
+            by_name: [telemetry_tally()]
+          },
           errors: [error_brief() | error()],
           dropped: non_neg_integer(),
           trimmed: non_neg_integer()
@@ -569,6 +609,7 @@ defmodule PhoenixDevToolbar.Report do
             heaviest: heaviest(callbacks, queries, brief)
           },
           renders: %{count: length(renders), total_us: total(renders)},
+          telemetry: telemetry_summary(events),
           errors: events |> errors_of(owners) |> Enum.map(&error_item(&1, brief)),
           dropped: sessions |> Enum.map(& &1.dropped) |> Enum.sum(),
           trimmed: sessions |> Enum.map(& &1.trimmed) |> Enum.sum()
@@ -767,6 +808,24 @@ defmodule PhoenixDevToolbar.Report do
     (callbacks_of(events) ++ inferred_of(events, sessions))
     |> Enum.sort_by(& &1.seq)
     |> matching(opts, [:callback, :event])
+  end
+
+  @doc """
+  The events the opt-in Telemetry plugin recorded for `target`, oldest first
+  (ADR 18): `[]` when the plugin is not attached. Options: `children:`,
+  `name:` (a part of the dotted name, e.g. `"checkout"`) and `kind:`.
+  """
+  @spec telemetry(target(), [telemetry_opt()]) :: [telemetry_event()]
+  def telemetry(target, opts \\ []) do
+    {_sessions, events} = read(target, opts)
+    name = opts[:name]
+    kind = opts[:kind]
+
+    for %Event{plugin: :telemetry} = event <- events,
+        item = telemetry_item(event),
+        name == nil or String.contains?(item.name, name),
+        kind == nil or item.kind == kind,
+        do: item
   end
 
   @doc "Every failure of `target`, oldest first. Option: `children:`."
@@ -1334,7 +1393,13 @@ defmodule PhoenixDevToolbar.Report do
        ),
        do: [error(event, :ecto, message, event.data[:stacktrace], origin(event, owners))]
 
+  defp error(%Event{plugin: :telemetry, kind: :exception, data: data} = event, _owners),
+    do: [error(event, :telemetry, telemetry_message(data), data[:stacktrace], nil)]
+
   defp error(_event, _owners), do: []
+
+  defp telemetry_message(%{name: name} = data),
+    do: dotted(name) <> ": " <> (data[:error] || "exception")
 
   defp error(event, source, message, stacktrace, origin) do
     %{
@@ -1388,4 +1453,42 @@ defmodule PhoenixDevToolbar.Report do
   defp module_name(module) when is_atom(module), do: inspect(module)
 
   defp datetime(us) when is_integer(us), do: DateTime.from_unix!(us, :microsecond)
+
+  defp telemetry_item(%Event{data: data} = event) do
+    %{
+      sid: event.sid,
+      seq: event.seq,
+      span: event.span,
+      at: datetime(event.at),
+      name: dotted(data.name),
+      kind: event.kind,
+      duration_us: event.duration,
+      measurements: data[:measurements] || %{},
+      metadata: data[:metadata] || %{},
+      error: data[:error],
+      stacktrace: data[:stacktrace] || []
+    }
+  end
+
+  defp telemetry_summary(events) do
+    items = for %Event{plugin: :telemetry} = event <- events, do: telemetry_item(event)
+
+    by_name =
+      items
+      |> Enum.group_by(& &1.name)
+      |> Enum.map(fn {name, group} ->
+        %{
+          name: name,
+          count: length(group),
+          total_us: total(group),
+          errors: Enum.count(group, &(&1.kind == :exception))
+        }
+      end)
+      |> Enum.sort_by(&{-&1.total_us, -&1.count, &1.name})
+      |> Enum.take(@slowest)
+
+    %{count: length(items), errors: Enum.count(items, &(&1.kind == :exception)), by_name: by_name}
+  end
+
+  defp dotted(name) when is_list(name), do: Enum.map_join(name, ".", &to_string/1)
 end

@@ -77,7 +77,7 @@ defmodule PhoenixDevToolbar.Mcp.ProtocolTest do
         )
 
       assert result["tools"] |> Enum.map(& &1["name"]) |> Enum.sort() ==
-               ~w(compare_pages list_pages page_assigns_shape page_callbacks page_errors page_n_plus_one page_queries page_report page_summary recent_errors)
+               ~w(compare_pages list_pages page_assigns_shape page_callbacks page_errors page_n_plus_one page_queries page_report page_summary page_telemetry recent_errors)
 
       refute Map.has_key?(result, "resultType")
     end

@@ -30,11 +30,11 @@ defmodule PhoenixDevToolbar.Mcp.ToolsTest do
     message
   end
 
-  test "list/0 describes ten read-only tools with strict schemas" do
+  test "list/0 describes eleven read-only tools with strict schemas" do
     tools = Tools.list()
 
     assert Enum.map(tools, & &1["name"]) ==
-             ~w(list_pages page_summary page_queries page_callbacks page_n_plus_one page_errors recent_errors compare_pages page_report page_assigns_shape)
+             ~w(list_pages page_summary page_queries page_callbacks page_n_plus_one page_telemetry page_errors recent_errors compare_pages page_report page_assigns_shape)
 
     for tool <- tools do
       assert tool["annotations"] == %{"readOnlyHint" => true}
@@ -949,6 +949,30 @@ defmodule PhoenixDevToolbar.Mcp.ToolsTest do
         })
 
       assert msg == "Use after or path, not both."
+    end
+  end
+
+  describe "page_telemetry" do
+    test "lists events with filters, sort and paging" do
+      s = session(:request, path: "/t")
+      telemetry(s, [:demo, :checkout, :stop], us: 100)
+      telemetry(s, [:demo, :checkout, :stop], us: 900)
+      telemetry(s, [:demo, :pricing, :quote], kind: :point, metadata: %{"currency" => ~s("EUR")})
+
+      assert %{"total" => 3, "returned" => 3, "events" => [_, _, _]} =
+               call!("page_telemetry", %{"sid" => s.sid})
+
+      assert %{"total" => 2, "events" => [%{"duration_us" => 900}, %{"duration_us" => 100}]} =
+               call!("page_telemetry", %{
+                 "sid" => s.sid,
+                 "name" => "checkout",
+                 "sort" => "slowest"
+               })
+
+      assert %{"total" => 1, "events" => [%{"name" => "demo.pricing.quote"}]} =
+               call!("page_telemetry", %{"sid" => s.sid, "kind" => "point"})
+
+      assert call_error("page_telemetry", %{"sid" => s.sid, "kind" => "stop"}) =~ "kind: one of"
     end
   end
 

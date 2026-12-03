@@ -22,7 +22,9 @@ The data lives in the dev server's VM (`mix phx.server` or `mix dev`, in dev).
 - With the `phoenix-dev-toolbar` MCP server configured: call its tools
   instead of the Elixir below: `page_summary` (`path: "/posts"`) for step 3,
   `page_n_plus_one`, `page_queries` (compact rows, SQL cut to 160 bytes; `verbose: true` for full ones; filters `callback`, `event`, `span`, `seq_from`, `seq_to`; `group_by` `caller`, `origin`, `callback` (keys like `DemoWeb.PageLive handle_event "save"`, `(dead render)` for the request's own render) or `sql` returns counts per group; drill down with `page_summary`, its `callbacks.heaviest`, `page_queries` with `group_by: "caller"` and the `event`, then `verbose: true` rows), `page_callbacks` (`sort: "slowest"`; filters `callback`, `event`) and
-  `page_errors` for the details, `page_report` for a Markdown page to paste
+  `page_errors` for the details, `page_telemetry` for the host's own
+  `:telemetry` spans and events (opt-in Telemetry plugin; filters `name`,
+  `kind`), `page_report` for a Markdown page to paste
   (`Report.markdown/2`), `page_assigns_shape` for big lists in assigns that
   should be streams (live read: the page must be open; `live_view_sid`, `note`
   and `warning` say which LiveView was read). `compare_pages` gives each side
@@ -130,8 +132,11 @@ after_sid)` in Elixir (deltas, N+1 and errors fixed or new; mind its
   `callback` and `event` it ran in (`:request` outside any LiveView callback),
   `caller`, and `noise` (`"check_repo_status"` or `"framework"` for queries
   the framework runs on every dev request; nil for the app's own).
+- `Report.telemetry(page)`: the host's `:telemetry` spans and events when the
+  opt-in Telemetry plugin is configured (`name:` substring and `kind:`
+  filters), `[]` otherwise; `summary.telemetry.by_name` has the busiest names.
 - `Report.errors(page)`: request exceptions, failed callbacks and renders,
-  failed queries. A crash's call arguments (`stack_args`) are absent unless the
+  failed queries, spans that raised (`source: :telemetry`). A crash's call arguments (`stack_args`) are absent unless the
   developer enabled `stack_args: [agents: true]`: do not ask for them. The panel, including
   its standalone URL, shows them: do not open it to read them.
 

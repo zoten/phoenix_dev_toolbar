@@ -121,7 +121,7 @@ tools and fields. `serverInfo.version` in the `initialize` reply names the
 running release.
 
 Besides the per-page tools (`page_summary`, `page_queries`, `page_n_plus_one`,
-`page_errors`, `page_assigns_shape`), the server has `page_report` (a page as
+`page_errors`, `page_assigns_shape`, `page_telemetry` with the opt-in Telemetry plugin), the server has `page_report` (a page as
 Markdown) and an `audit_page` prompt (`path`) that runs a whole audit of one page.
 
 Query and N+1 fields worth knowing (with the repo's `stacktrace: true`):

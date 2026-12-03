@@ -22,6 +22,7 @@ defmodule PhoenixDevToolbar.Report.Markdown do
       slowest_callbacks(summary.callbacks.slowest),
       heaviest_callback(summary.callbacks.heaviest),
       unattributed(summary.unattributed),
+      telemetry(summary.telemetry),
       errors(summary.errors),
       lost(summary)
     ]
@@ -173,6 +174,16 @@ defmodule PhoenixDevToolbar.Report.Markdown do
       "## Unattributed queries\n\n#{count(un.count, "query", "queries")} in no callback (usually handle_info or PubSub).",
       ["Origin", "Count", "Time"],
       rows
+    )
+  end
+
+  defp telemetry(%{count: 0}), do: nil
+
+  defp telemetry(%{count: count, by_name: by_name}) do
+    table(
+      "## Telemetry\n\n#{count(count, "event", "events")} from the Telemetry plugin; the busiest names:",
+      ["Name", "Count", "Time", "Errors"],
+      for(t <- by_name, do: [code(t.name), t.count, ms(t.total_us), t.errors])
     )
   end
 

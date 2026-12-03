@@ -148,6 +148,25 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
         page_props()
       ),
       tool(
+        "page_telemetry",
+        "List a page's telemetry events",
+        "The :telemetry events and spans of a page recorded by the opt-in Telemetry plugin (ADR 18): the host's own spans, HTTP clients, mailers. Empty when the plugin is not configured. name is the dotted event name; kind is span (a :stop, with duration_us), exception (with error and stacktrace) or point (a plain event). metadata values are truncated, redacted strings. Only events fired in the page's processes or in tasks they started are recorded. Filter with name (a part of the dotted name) and kind.",
+        Map.merge(page_props(), %{
+          "limit" => int_prop("Maximum events to return.", 1, 200, 50),
+          "offset" => offset_prop(),
+          "sort" => sort_prop(),
+          "name" => %{
+            "type" => "string",
+            "description" => "Only names containing this, e.g. checkout or my_app.payments."
+          },
+          "kind" => %{
+            "type" => "string",
+            "enum" => ["span", "exception", "point"],
+            "description" => "Only this kind."
+          }
+        })
+      ),
+      tool(
         "page_errors",
         "List a page's errors",
         "Failures of a page: request exceptions, failed callbacks and renders, failed queries.",
@@ -390,6 +409,13 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
   defp execute("page_callbacks", args, opts) do
     with {:ok, filters} <- filter_args(args, [:callback, :event], []) do
       rows("callbacks", &Report.callbacks(&1, filters), args, opts, & &1)
+    end
+  end
+
+  defp execute("page_telemetry", args, opts) do
+    with {:ok, filters} <- filter_args(args, [:name], []),
+         {:ok, kind} <- telemetry_kind_arg(args) do
+      rows("events", &Report.telemetry(&1, kind ++ filters), args, opts, & &1)
     end
   end
 
@@ -726,6 +752,21 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
 
   # Filters as Report options: strings stay strings (never atoms), integers
   # are non-negative.
+  @telemetry_kinds %{"span" => :span, "exception" => :exception, "point" => :point}
+
+  defp telemetry_kind_arg(args) do
+    case Map.get(args, "kind") do
+      nil ->
+        {:ok, []}
+
+      kind when is_map_key(@telemetry_kinds, kind) ->
+        {:ok, [kind: Map.fetch!(@telemetry_kinds, kind)]}
+
+      other ->
+        {:error, "kind: one of span, exception or point, got #{inspect(other, limit: 5)}."}
+    end
+  end
+
   defp filter_args(args, strings, integers) do
     with {:ok, text} <- collect(args, strings, &string_arg/2),
          {:ok, numbers} <- collect(args, integers, &filter_int/2) do

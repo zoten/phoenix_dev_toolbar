@@ -37,6 +37,33 @@ defmodule PhoenixDevToolbar.ReportFixtures do
     insert(session, :ecto, :query, data, Keyword.put_new(opts, :us, 100))
   end
 
+  # As the Telemetry plugin stores them (ADR 18).
+  def telemetry(session, name, opts \\ []) do
+    kind = Keyword.get(opts, :kind, :span)
+
+    data =
+      %{
+        name: name,
+        pid: "#PID<0.1.0>",
+        measurements: Keyword.get(opts, :measurements, %{}),
+        metadata: Keyword.get(opts, :metadata, %{})
+      }
+      |> then(fn data ->
+        case kind do
+          :exception ->
+            Map.merge(data, %{
+              error: "** (RuntimeError) declined",
+              stacktrace: ["lib/app.ex:3: App.pay/0"]
+            })
+
+          _other ->
+            data
+        end
+      end)
+
+    insert(session, :telemetry, kind, data, opts)
+  end
+
   def callback(session, callback, opts \\ []) do
     data = %{
       callback: callback,

@@ -645,6 +645,66 @@ defmodule PhoenixDevToolbar.ReportTest do
     end
   end
 
+  describe "telemetry/2" do
+    test "lists the plugin's events, filtered by name and kind" do
+      s = session(:request, path: "/t")
+      telemetry(s, [:demo, :checkout, :stop], us: 300, metadata: %{plan: ~s("pro")})
+      telemetry(s, [:demo, :pricing, :quote], kind: :point, measurements: %{amount: 42})
+      telemetry(s, [:demo, :checkout, :exception], kind: :exception, us: 50)
+
+      assert [span, point, exception] = Report.telemetry(s.sid)
+      assert %{name: "demo.checkout.stop", kind: :span, duration_us: 300} = span
+      assert span.metadata == %{plan: ~s("pro")}
+      assert %{kind: :point, measurements: %{amount: 42}, duration_us: nil} = point
+      assert %{error: "** (RuntimeError) declined", stacktrace: [_]} = exception
+      assert %DateTime{} = span.at
+
+      assert [%{kind: :span}, %{kind: :exception}] = Report.telemetry(s.sid, name: "checkout")
+      assert [%{kind: :point}] = Report.telemetry(s.sid, kind: :point)
+    end
+
+    test "is empty for a page without telemetry events" do
+      s = session(:request, path: "/t")
+      callback(s, :mount)
+
+      assert Report.telemetry(s.sid) == []
+    end
+
+    test "a span that raised is an error with its name, and counts in the summary" do
+      s = session(:request, path: "/t")
+      telemetry(s, [:demo, :checkout, :stop], us: 300)
+      telemetry(s, [:demo, :checkout, :stop], us: 100)
+      telemetry(s, [:demo, :checkout, :exception], kind: :exception, us: 50)
+
+      assert [
+               %{
+                 source: :telemetry,
+                 message: "demo.checkout.exception: ** (RuntimeError) declined"
+               }
+             ] =
+               Report.errors(s.sid)
+
+      assert %{
+               count: 3,
+               errors: 1,
+               by_name: [
+                 %{name: "demo.checkout.stop", count: 2, total_us: 400, errors: 0},
+                 %{name: "demo.checkout.exception", count: 1, total_us: 50, errors: 1}
+               ]
+             } = Report.summary(s.sid).telemetry
+    end
+
+    test "the Markdown report has a Telemetry table only when there are events" do
+      s = session(:request, path: "/t")
+      callback(s, :mount)
+      refute Report.markdown(s.sid) =~ "## Telemetry"
+
+      telemetry(s, [:demo, :checkout, :stop], us: 300)
+      assert Report.markdown(s.sid) =~ "## Telemetry"
+      assert Report.markdown(s.sid) =~ "`demo.checkout.stop`"
+    end
+  end
+
   describe "errors/2" do
     test "collects request exceptions, failed callbacks and renders, failed queries" do
       s = session(:live_view, path: "/users")

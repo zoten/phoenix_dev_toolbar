@@ -117,13 +117,16 @@ Combined reviewer for T2 (runs in host processes) and T5 (tracing).
 
 ### T4: Report and MCP (ADR 13, 15)
 
-- `Report.telemetry(target, opts)`: events with name, kind, duration, span,
-  metadata; `name_prefix:` filter; newest page by default. Spans also summed
-  per name into `summary/2` (count, total_us) when the plugin is attached.
-- MCP `page_telemetry`: `sid`/`path`, `prefix`, `limit`, through the existing
-  cap and `offset` (ADR 15). `Report.markdown/2` gets a "Telemetry" table when
-  present. Update `usage-rules.md` and the report skill.
-- Tests: `report_test.exs`, `mcp/tools_test.exs`.
+- `Report.telemetry(target, opts)`: name (dotted), kind, duration_us, span,
+  measurements, metadata, error, stacktrace; `children:`, `name:` (substring)
+  and `kind:` filters. `summary/2` gets `telemetry` (`count`, `errors`,
+  `by_name`: top 5 names by time, always present, zero without the plugin);
+  a span that raised is an error with `source: :telemetry`.
+- MCP `page_telemetry`: `sid`/`path`, `name`, `kind`, `sort`, `limit`,
+  `offset`, through the existing cap (ADR 15). `Report.markdown/2` gets a
+  Telemetry table when there are events. `usage-rules.md`, the report skill,
+  the agent guide and the README list the tool.
+- Tests: `report_test.exs`, `mcp/tools_test.exs`, `mcp/protocol_test.exs`.
 
 ### T5: discovery mode (OTP 27+, `lib/phoenix_dev_toolbar/telemetry_discovery.ex`, combined review)
 

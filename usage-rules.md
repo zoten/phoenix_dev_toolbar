@@ -69,7 +69,9 @@ When the project's MCP config has the `phoenix-dev-toolbar` server
 - `recent_errors` after a change: crashes in `handle_info` or in other tabs that
   the page lookups miss (`since` takes the sid you measured: errors after that page started, never that page's own; or a time; `limit`).
 - `page_queries`, `page_callbacks` (`sort: "slowest"`, `limit`, filters `callback`, `event`; `page_queries` also `span`, `seq_from`, `seq_to`, compact rows unless `verbose: true`, and `group_by` `caller`, `origin`, `callback` (keys like `DemoWeb.PageLive handle_event "save"`) or `sql`: counts per group instead of rows),
-  `page_n_plus_one`, `page_errors` for the details. Queries carry `callback`,
+  `page_n_plus_one`, `page_errors` for the details. `page_telemetry` lists the
+  host's own `:telemetry` spans and events (HTTP calls, mailers, custom spans)
+  when the opt-in Telemetry plugin is configured: `name` and `kind` filters. Queries carry `callback`,
   `event`, `origin` (the Repo call site), `caller` (the LiveView, controller
   or `on_mount` frame above it) and `noise` (framework queries such as
   `Phoenix.Ecto.CheckRepoStatus`, left out of `page_summary` counts). N+1
