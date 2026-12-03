@@ -58,6 +58,8 @@ true, missing values are omitted.
 | `render` | `data-pdt-error` |
 | `client` | `data-pdt-event` (the `phx:*` type) |
 | `request` | `data-pdt-kind` (`response`, `dispatch`, `exception`), `data-pdt-method`, `data-pdt-status`, `data-pdt-error` |
+| `telemetry` (ADR 18) | `data-pdt-kind` (`span`, `exception`, `point`), `data-pdt-name` (dotted), `data-pdt-error` |
+| `discovered` (ADR 18, no sid, seq, duration) | `data-pdt-name`, `data-pdt-count`, `data-pdt-pinned`, `data-pdt-held` |
 | `profile` (no sid, seq, duration) | `data-pdt-callback` (the row label), `data-pdt-count`, `data-pdt-total-us`, `data-pdt-max-us` |
 | `#pdt-empty` | `data-pdt-lookup`: `sid`, `path`, `newest` or `gated` (why there is no page) |
 | phase tag in a row | `data-pdt-phase`: `http`, `live` or `client` (where the event ran) |

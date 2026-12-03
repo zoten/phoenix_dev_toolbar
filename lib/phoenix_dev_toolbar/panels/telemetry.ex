@@ -386,7 +386,11 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
         {elem(@discovery, 1)}
       </span>
     </div>
-    <div :if={@discovered != []} id="pdt-telemetry-discovered-box">
+    <div
+      :if={@discovered != []}
+      id="pdt-telemetry-discovered-box"
+      class="pdt-telemetry__discovered"
+    >
       <ul id="pdt-telemetry-discovered" class="pdt-list">
         <li
           :for={{{name, count}, index} <- Enum.with_index(@discovered)}
@@ -400,7 +404,7 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
         >
           <div class="pdt-row__head">
             <code>{dotted(name)}</code>
-            <span class="pdt-tag">{count} calls</span>
+            <span class="pdt-tag">{calls(count)}</span>
             <span :if={MapSet.member?(@pinned, name)} class="pdt-tag">attached</span>
             <span
               :if={MapSet.member?(@held, name)}
@@ -442,6 +446,9 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
     </div>
     """
   end
+
+  defp calls(1), do: "1 call"
+  defp calls(count), do: "#{count} calls"
 
   defp config_line(discovered),
     do: "events: " <> inspect(Enum.map(discovered, &elem(&1, 0)), limit: :infinity)

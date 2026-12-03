@@ -143,9 +143,9 @@ public plugin behaviour, ADR 05):
 
 **Handler rules**: `PhoenixDevToolbar.Collector` attaches one handler per event name
 (id `{PhoenixDevToolbar.Collector, event}`, an external function capture) that fans out
-to the plugins declaring that event. The handler config holds module names only
-(`:telemetry` copies it into every emitting process); a tracked process reads the
-plugins' configs from persistent_term, without copying, into `Context.config`. The body
+to the plugins declaring that event. The handler config is `nil` (`:telemetry` copies
+it into every emitting process); a tracked process reads the event's plugins (a routes
+map) and their configs from persistent_term, without copying, into `Context.config`. The body
 is wrapped in `catch` (every class: a raising handler is detached by `:telemetry`) and
 each plugin call in `catch`: a plugin that raises, throws, exits or returns something
 other than `{:record, %Event{}}` or `:skip` is quarantined: a bounded error banner is
@@ -156,7 +156,8 @@ the handler level `catch` (logged once per error type). No synchronous GenServer
 no I/O on the normal path; payloads are truncated before leaving the plugin. Plugins
 come from `config :phoenix_dev_toolbar, plugins: [...]`, expanded and validated by
 `PhoenixDevToolbar.Config` (ADR 05); `init/1` runs and handlers are attached when the
-application starts, and detached in `prep_stop/1`.
+application starts, and detached in `prep_stop/1`. The opt-in Telemetry plugin (ADR 18)
+attaches host and library events under these same rules and attribution.
 
 ## Consequences
 

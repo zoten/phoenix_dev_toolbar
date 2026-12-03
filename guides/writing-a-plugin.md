@@ -5,6 +5,13 @@ LiveView, Process and System panels are plugins too, written against the same AP
 builds one step by step; the complete example is the Oban plugin in the
 repository's `examples/oban` folder.
 
+> #### Try the Telemetry plugin first {: .tip}
+>
+> If the library you want to see emits `:telemetry` events, the opt-in
+> `PhoenixDevToolbar.Plugins.Telemetry` may already show them: list the events
+> or a prefix, or let its tab discover them (OTP 27+). Write a plugin when you
+> want a dedicated tab, a summary or badges of your own.
+
 > #### Experimental {: .warning}
 >
 > The plugin API may change in any 0.0.x release and is unstable before 1.0:

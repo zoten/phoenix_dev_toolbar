@@ -26,6 +26,7 @@ you are working on.
 - **Element inspector**: press the pick button (a crosshair, in the bar or the open panel), click anything on the page, and the LiveView tab shows the component that owns it (selected in the tree), its `phx-*` binding and the HEEx source that rendered it, from LiveView's `debug_heex_annotations` and `debug_attributes` (on by default in a Phoenix 1.8 app's dev config). With `PLUG_EDITOR` set, the files open in your editor. Hovering a tree row outlines its element on the page.
 - **Process tab**: memory, message queue, reductions and garbage collection of the page's LiveView, with links, monitors and nested LiveViews.
 - **System tab**: open any process by pid or name, read its info and stacktrace, walk its supervision and application trees, and list the top processes by memory, reductions or queue. Opt-in actions (`actions:` option): state read, kill, suspend, message peek and a message trace (OTP 27+).
+- **Telemetry plugin** (opt-in): any `:telemetry` event or span the page triggers (your own spans, HTTP clients, mailers), by name, prefix or your `Telemetry.Metrics` module, with durations, metadata and span errors. On OTP 27+ it can discover which events the page emits and attach them in one click.
 - **Cluster and Eval plugins** (experimental, opt-in): connected nodes, and read queries or code evaluated on the node.
 - **Plugin API**: your own tabs and badges, with a [guide](https://hexdocs.pm/phoenix_dev_toolbar/writing-a-plugin.html).
 - **Docks and resize**: bottom, top, left or right, draggable size, collapse to a thin bar or hide to a pill. It follows LiveView live navigation.
@@ -78,6 +79,10 @@ you are working on.
 **System tab: inspecting a process**
 
 ![System tab: inspecting a process](media/system.png)
+
+**Telemetry tab: a page's spans, and the events discovery found**
+
+![Telemetry tab: a page's spans, and the events discovery found](media/telemetry-tab.png)
 
 **Docked on the right**
 
@@ -142,6 +147,8 @@ config :phoenix_dev_toolbar,
   # read only, and code only for this machine's browser with allow: :eval unless clients: :any,
   # see SECURITY.md):
   # plugins: [:defaults, PhoenixDevToolbar.Plugins.Cluster, {PhoenixDevToolbar.Plugins.Eval, allow: :eval}],
+  # Opt-in: any :telemetry event or span a page triggers, by name or prefix:
+  # plugins: [:defaults, {PhoenixDevToolbar.Plugins.Telemetry, prefixes: [[:my_app]], metrics: MyAppWeb.Telemetry}],
   # Kill, suspend, message peek, state read and trace are off (false, the default).
   # :local allows them for a browser on this machine (loopback or the machine's own
   # LAN address, no proxy); :any for Docker, the LAN or a proxy or tunnel (anyone
@@ -194,7 +201,7 @@ config :phoenix_dev_toolbar,
 ```
 
 Each built-in plugin documents its options in its module docs: `PhoenixDevToolbar.Plugins.Ecto`,
-`.Process`, `.System`, `.Cluster` and `.Eval`.
+`.Process`, `.System`, `.Telemetry`, `.Cluster` and `.Eval`.
 
 Invalid `limits` values are logged at boot and keep their default.
 

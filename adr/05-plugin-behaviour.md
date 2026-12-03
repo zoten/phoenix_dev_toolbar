@@ -15,7 +15,7 @@ broken plugin from breaking the host or the rest of the toolbar.
 ## Decision
 
 Every panel, built-ins included (`PhoenixDevToolbar.Plugins.Ecto`, `.Request`,
-`.LiveView`, `.Process`, `.System`), implements the public `PhoenixDevToolbar.Plugin` behaviour, and its
+`.LiveView`, `.Process`, `.System`, and the opt-in `.Telemetry`, ADR 18), implements the public `PhoenixDevToolbar.Plugin` behaviour, and its
 tab is a `PhoenixDevToolbar.Panel` LiveComponent. Guide: `guides/writing-a-plugin.md`;
 example: `examples/oban` (the jobs a page enqueued).
 
@@ -46,10 +46,14 @@ atom other than the reserved `:client` and the name a string):
   `telemetry_events/1`; a plugin whose `init/1` returns an error, raises, or whose
   events are not non empty lists of atoms is logged and left out (`:telemetry.attach/4`
   would otherwise raise in the host's application start). Event names a plugin lists
-  twice are attached once. The handler config holds module names only: `:telemetry`
-  copies it into every emitting process, tracked or not. Configs live in
-  persistent_term and are read (no copy) once the process is known to be tracked, then
-  handed over in `Context.config`. A recorded event is stamped with the plugin's own id,
+  twice are attached once. When the opt-in Telemetry plugin (ADR 18) and another plugin
+  declare the same event, the Telemetry plugin is dropped from it. The handler config is
+  `nil`: `:telemetry` copies it into every emitting process, tracked or not. The routes
+  (event to plugins) and configs live in persistent_term and are read (no copy) once the
+  process is known to be tracked, then handed over in `Context.config`.
+  `Collector.refresh/1` re-runs one plugin's `init/1` and attaches only the names it
+  added, detaching the ones it dropped (kept handlers are untouched, no event is lost);
+  a failed `init/1` keeps the previous names. Attach, refresh and detach share one lock. A recorded event is stamped with the plugin's own id,
   whatever `Event.new/4` was given: a plugin cannot fill another one's tab, cap or summary. `Collector.plugins/0` lists the attached plugins
   with their config, in configuration order, for the panel.
 - **Context**: `sid`, `source` (`:self` or `:caller` for `$callers` children), `config`,

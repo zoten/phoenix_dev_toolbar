@@ -479,6 +479,11 @@ input:focus-visible, textarea:focus-visible { outline-offset: 0; }
 
 .pdt-error { margin-block-start: 4px; color: var(--pdt-error); }
 
+/* Telemetry discovery (ADR 18): a bounded list above the events. */
+.pdt-telemetry__discovered { border-block-end: 1px solid var(--pdt-border); }
+.pdt-telemetry__discovered > .pdt-list { max-block-size: 13rem; overflow: auto; }
+.pdt-telemetry__discovered > .pdt-details { padding: 0 12px 8px; }
+
 /* LiveView tab: sub-tabs, profiler table, diff and push tags */
 
 .pdt-subtabs {

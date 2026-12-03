@@ -338,7 +338,10 @@ defmodule Demo.CounterLive do
   end
 
   # A host span around a task that emits its own event (Telemetry tab, ADR 18).
+  # [:demo, :cart, :add] is not configured: the tab's discovery finds it.
   def handle_event("checkout", %{"fail" => fail}, socket) do
+    :telemetry.execute([:demo, :cart, :add], %{quantity: 3}, %{sku: "TEA-01"})
+
     _ =
       try do
         :telemetry.span([:demo, :checkout], %{cart_id: 7, plan: "pro"}, fn ->

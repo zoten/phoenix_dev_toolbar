@@ -153,10 +153,10 @@ Combined reviewer for T2 (runs in host processes) and T5 (tracing).
 
 ### T6: harness, docs, media
 
-- `dev.exs`: a demo LiveView event that runs
-  `:telemetry.span([:demo, :pricing], ...)` around a `Task.async` and fires a
-  plain `[:demo, :cart, :add]` event; harness config enables the plugin with
-  `prefixes: [[:demo]]`.
+- `dev.exs`: the Events page's checkout runs `:telemetry.span([:demo,
+  :checkout], ...)` around a `Task.async` that emits `[:demo, :pricing,
+  :quote]`, and fires `[:demo, :cart, :add]`, left out of the harness config
+  (`events:` lists the other two) so discovery has a name to attach.
 - ADR 18 written, ADR README row, next free number 19; ADR 05, 02 notes; roadmap
   line; CHANGELOG lines; guide section in `guides/writing-a-plugin.md` pointing
   to it as "before writing a plugin, try the Telemetry plugin".
