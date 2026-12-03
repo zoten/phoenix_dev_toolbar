@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.8] - 2026-12-03
+
 - Opt-in Telemetry plugin: any event or span a page triggers, by name, prefix or metrics module (ADR 18)
 - `Report.telemetry/2`, `summary.telemetry`, MCP `page_telemetry`, span errors in `errors` (ADR 13, 15, 18)
 - Telemetry tab event discovery (OTP 27+) with Attach and a config line (ADR 18)
