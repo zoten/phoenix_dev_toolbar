@@ -92,4 +92,44 @@ defmodule PhoenixDevToolbar.TelemetryPanelTest do
     assert has_element?(panel, "#pdt-telemetry-attached", "3 names attached")
     assert [_theirs, _ours] = :telemetry.list_handlers([:pdt_tel_panel, :late])
   end
+
+  describe "discovery" do
+    @describetag :trace_sessions
+
+    setup do
+      on_exit(&Telemetry.reset_pins/0)
+    end
+
+    test "finds the page's events, attaches one and prints the config" do
+      {host, sid} = visit("/demo")
+      panel = open_tab(sid, "telemetry")
+
+      panel |> element("#pdt-telemetry-discover") |> render_click()
+      assert has_element?(panel, "#pdt-telemetry-discovery-running")
+
+      render_hook(host, "echo", %{"value" => "one"})
+      render_hook(host, "echo", %{"value" => "two"})
+      _ = :sys.get_state(PhoenixDevToolbar.TelemetryDiscovery)
+      panel |> element("#pdt-telemetry-discovery-stop") |> render_click()
+
+      assert has_element?(
+               panel,
+               ~s|[data-pdt-row="discovered"][data-pdt-name="pdt_test.echo"][data-pdt-count="2"]:not([data-pdt-pinned])|
+             )
+
+      assert has_element?(panel, "#pdt-telemetry-config", "events: [[:pdt_test, :echo]]")
+      refute has_element?(panel, ~s([data-pdt-name^="phoenix."]))
+      assert has_element?(panel, "#pdt-telemetry-discovery-covered")
+
+      panel |> element(~s([data-pdt-name="pdt_test.echo"] button)) |> render_click()
+      render_async(panel)
+
+      assert has_element?(panel, ~s([data-pdt-name="pdt_test.echo"][data-pdt-pinned]))
+      assert [:pdt_test, :echo] in Telemetry.pins()
+
+      render_hook(host, "echo", %{"value" => "three"})
+      flush(panel)
+      assert has_element?(panel, ~s([data-pdt-row="telemetry"][data-pdt-name="pdt_test.echo"]))
+    end
+  end
 end

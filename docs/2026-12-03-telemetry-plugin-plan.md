@@ -130,24 +130,26 @@ Combined reviewer for T2 (runs in host processes) and T5 (tracing).
 
 ### T5: discovery mode (OTP 27+, `lib/phoenix_dev_toolbar/telemetry_discovery.ex`, combined review)
 
-- A toolbar child only when the plugin is attached and `:trace` is available
-  (same gate as `Tracer`, ADR 11). Panel button "Discover events" on the
-  current page: traces calls to `:telemetry.execute/3` (local pattern, so
-  `:telemetry.span/3` is caught) in a trace session on the page's tracked pids
-  with `set_on_spawn`, using the `arity` flag and a match spec that returns only
-  the event name: the tracer never receives measurements or metadata.
-- Collects distinct names with counts, at most 500 names; stops after 30 s, on
-  Stop, when the panel goes away; destroys the session on every stop and on its
-  own exit. One discovery on the node at a time; follows `actions:` and the
-  protected set (ADR 10).
-- Result: a list with a "Pin" checkbox and a "Copy config" button that prints
-  the `events:`/`prefixes:` lines. Pins attach for the running node only
-  (re-run `Collector.attach/1` with pins merged, bounded by `max_events:`);
-  restart forgets them, the copied config keeps them.
+- A toolbar child (idle until asked, like `Tracer`, ADR 11). The tab's
+  "Discover events" traces the page's LiveView (`@page.owner`, so the tab is
+  an internal panel and gets the actions context) with `set_on_spawn`, calls
+  to `:telemetry.execute/3` with a local pattern (`:telemetry.span/3` is
+  caught), the `arity` flag and a match spec returning only the event name:
+  measurements and metadata never reach the tracer.
+- Distinct names with counts, at most 500 names or 50 000 calls; stops after
+  30 s, on Stop, when the traced process exits or the panel goes away; every
+  stop destroys the session, and so does the server's own exit. One discovery
+  on the node at a time; `actions:` and the protected set apply (ADR 10). The
+  tab polls its status once a second while it runs.
+- Result: names other tabs cover (deny prefixes, or collected by another
+  plugin) are counted apart, not listed. Each name has an Attach button (a
+  span's `:start` counts as attached with its span), plus Attach all and the
+  `events:` config line to keep them. Attached names are pins in
+  persistent_term (at most 200), added to `events:` by the plugin's `init/1`,
+  applied with `Collector.refresh/1`; a restart forgets them.
 - On OTP 26 the button is replaced by a note.
-- Tests: tagged `:otp27`, skipped below; one page emits `[:demo, :pricing]`
-  spans, discovery returns the name and count, session destroyed after stop
-  (assert via `:trace.session_info/1`).
+- Tests: `telemetry_discovery_test.exs` and the panel discovery test, tagged
+  `:trace_sessions` (skipped below OTP 27).
 
 ### T6: harness, docs, media
 

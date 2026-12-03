@@ -329,7 +329,8 @@ defmodule PhoenixDevToolbar.PanelLayout do
   @internal_panels [
     PhoenixDevToolbar.Panels.Process,
     PhoenixDevToolbar.Panels.System,
-    PhoenixDevToolbar.Panels.Eval
+    PhoenixDevToolbar.Panels.Eval,
+    PhoenixDevToolbar.Panels.Telemetry
   ]
 
   defp internal_assigns(%{panel: panel}, pdt_actions) when panel in @internal_panels,

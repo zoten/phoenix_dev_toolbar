@@ -265,6 +265,13 @@ defmodule PhoenixDevToolbar.Collector do
 
   defp yield_shared(event_plugins), do: event_plugins
 
+  @doc false
+  # Whether a plugin other than `plugin` collects `event` (ADR 18: the tab's
+  # discovery marks those names as covered elsewhere).
+  @spec collected_by_other?(:telemetry.event_name(), module()) :: boolean()
+  def collected_by_other?(event, plugin),
+    do: Map.get(:persistent_term.get(@routes_key, %{}), event, []) -- [plugin] != []
+
   @doc "The attached plugins with their config, in configuration order."
   @spec plugins() :: [{module(), term()}]
   def plugins, do: :persistent_term.get(@plugins_key, [])

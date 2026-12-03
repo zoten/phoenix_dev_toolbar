@@ -99,7 +99,9 @@ defmodule PhoenixDevToolbar.TelemetryNames do
         do: name
   end
 
-  defp expand(name) do
+  @doc "The names attaching `name` adds: a span edge becomes its `:stop` and `:exception`."
+  @spec expand(name()) :: [name()]
+  def expand(name) do
     case Enum.reverse(name) do
       [edge | base] when edge in [:start, :stop, :exception] ->
         [Enum.reverse(base, [:stop]), Enum.reverse(base, [:exception])]
@@ -109,7 +111,9 @@ defmodule PhoenixDevToolbar.TelemetryNames do
     end
   end
 
-  defp denied?(name), do: Enum.any?(@deny, &List.starts_with?(name, &1))
+  @doc "Whether prefix matches skip `name` (Phoenix, VM and poller events) or it is the toolbar's own."
+  @spec denied?(name()) :: boolean()
+  def denied?(name), do: Enum.any?([@own | @deny], &List.starts_with?(name, &1))
   defp excluded?(name, exclude), do: Enum.any?(exclude, &List.starts_with?(name, &1))
 
   defp name?([_ | _] = name), do: Enum.all?(name, &is_atom/1)

@@ -63,6 +63,8 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
   # Entries walked past the ones kept, to skip the dropped keys.
   @walk_slack 8
   @refreshed {Telemetry, :refreshed}
+  @pins {Telemetry, :pins}
+  @max_pins 200
 
   @impl PhoenixDevToolbar.Plugin
   def init(opts) do
@@ -74,6 +76,7 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
          :ok <- boolean(opts, :attached),
          :ok <- allowlist(opts[:metadata]),
          :ok <- max_events(opts[:max_events]) do
+      opts = Keyword.update(opts, :events, pins(), &(&1 ++ pins()))
       {names, dropped} = TelemetryNames.resolve(opts, sources(opts))
       warn_dropped(dropped)
       {:ok, %{events: names, metadata: opts[:metadata] || []}}
@@ -137,6 +140,27 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
   @spec reset_after_boot() :: :ok
   def reset_after_boot do
     _ = :persistent_term.erase(@refreshed)
+    :ok
+  end
+
+  @doc false
+  # Names pinned from the tab's discovery (ADR 18): attached until the node
+  # restarts, on top of the configured ones, after `Collector.refresh/1`.
+  # Event names the emitter already created (atoms exist), at most @max_pins.
+  @spec pin([:telemetry.event_name()]) :: :ok
+  def pin(names) do
+    pinned = Enum.take(Enum.uniq(pins() ++ names), @max_pins)
+    :persistent_term.put(@pins, pinned)
+  end
+
+  @doc false
+  @spec pins() :: [:telemetry.event_name()]
+  def pins, do: :persistent_term.get(@pins, [])
+
+  @doc false
+  @spec reset_pins() :: :ok
+  def reset_pins do
+    _ = :persistent_term.erase(@pins)
     :ok
   end
 
