@@ -22,9 +22,18 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
   A name no handler or metric mentions is only attached when listed in
   `events:`.
 
+  On OTP 27 and later, the tab's "Discover events" traces the page's LiveView
+  (and the processes it starts) for up to 30 seconds and lists the event names
+  it emits. Attach adds a name until the server restarts (Detach removes it);
+  attached names count against `max_events:`, and the tab prints the
+  `events:` entries to add to keep them.
+
   ## Options
 
-    * `:events`: exact event names, e.g. `[[:my_app, :checkout, :stop]]`
+    * `:events`: exact event names, e.g. `[[:my_app, :checkout, :stop]]`. A name
+      ending in `:start`, `:stop` or `:exception` is a span edge, attached as the
+      span's `:stop` and `:exception` (a plain event named `...:start` is not
+      recorded: a warning says so)
     * `:prefixes`: name prefixes matched against the names found, e.g. `[[:my_app]]`
     * `:metrics`: a module with `metrics/0` (a `Telemetry.Metrics` list): its event names are candidates
     * `:attached`: also take the names other handlers are attached to (default `true`)
@@ -32,7 +41,7 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
     * `:metadata`: per prefix allowlist of metadata keys, e.g. `[{[:my_app], [:user_id, :plan]}]`
       (the longest matching prefix wins); without one, up to 12 keys are kept, minus heavy
       ones such as `:conn` and `:socket`
-    * `:max_events`: the most names attached, a span counting once (default 200)
+    * `:max_events`: the most names attached, a span counting once (default 200; `nil` means the default)
 
   A span (`:start`, `:stop`, `:exception`) is attached on its `:stop` and
   `:exception` only, and recorded once with its duration. Events the other
@@ -70,12 +79,13 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
   def init(opts) do
     with :ok <- known(opts),
          :ok <- names(opts, :events, &event_name?/1),
-         :ok <- names(opts, :prefixes, &atoms?/1),
+         :ok <- names(opts, :prefixes, &event_name?/1),
          :ok <- names(opts, :exclude, &event_name?/1),
          :ok <- metrics(opts[:metrics]),
          :ok <- boolean(opts, :attached),
          :ok <- allowlist(opts[:metadata]),
          :ok <- max_events(opts[:max_events]) do
+      warn_start_events(Keyword.get(opts, :events, []))
       opts = Keyword.update(opts, :events, pins(), &(&1 ++ pins()))
       {names, dropped} = TelemetryNames.resolve(opts, sources(opts))
       warn_dropped(dropped)
@@ -107,8 +117,11 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
   def badges(%{events: events, exceptions: exceptions}),
     do: [
       %{id: "telemetry", text: "#{events} telemetry", level: :info},
-      %{id: "telemetry-errors", text: "#{exceptions} span errors", level: :error}
+      %{id: "telemetry-errors", text: span_errors(exceptions), level: :error}
     ]
+
+  defp span_errors(1), do: "1 span error"
+  defp span_errors(count), do: "#{count} span errors"
 
   @doc false
   # Once per boot, from the plug on the first tracked request: the host has
@@ -142,6 +155,12 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
     _ = :persistent_term.erase(@refreshed)
     :ok
   end
+
+  @doc false
+  # Test support: marks the post-boot refresh as done so a request does not
+  # spawn one (`Collector.attach/1` resets the flag).
+  @spec mark_refreshed() :: :ok
+  def mark_refreshed, do: :persistent_term.put(@refreshed, true)
 
   @doc false
   # Names pinned from the tab's discovery (ADR 18): attached until the node
@@ -179,7 +198,7 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
       name: event,
       pid: inspect(self()),
       measurements: measurements(measurements),
-      metadata: metadata(event, kind, metadata, config.metadata)
+      metadata: metadata(event, kind, metadata, config.metadata, Truncate.lowered_redact_keys())
     }
 
     {:record,
@@ -216,13 +235,13 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
   defp measurement?({key, value}),
     do: is_atom(key) and is_number(value) and key not in @skip_measurements
 
-  defp metadata(event, kind, metadata, allowlists) when is_map(metadata) do
+  defp metadata(event, kind, metadata, allowlists, redact) when is_map(metadata) do
     metadata
     |> select(event, kind, allowlists)
-    |> Map.new(fn {key, value} -> {key(key), value(key, value)} end)
+    |> Map.new(fn {key, value} -> {key(key), value(key, value, redact)} end)
   end
 
-  defp metadata(_event, _kind, _metadata, _allowlists), do: %{}
+  defp metadata(_event, _kind, _metadata, _allowlists, _redact), do: %{}
 
   # Walks at most @metadata_keys entries plus the dropped ones it meets: the
   # host's metadata map is never copied whole.
@@ -270,10 +289,10 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
   defp drop_keys(:exception), do: @error_keys ++ @drop_keys
   defp drop_keys(_kind), do: @drop_keys
 
-  defp value(key, value) do
-    case Truncate.sensitive_key?(key) do
+  defp value(key, value, redact) do
+    case Truncate.sensitive_key?(key, redact) do
       true -> ~s("[REDACTED]")
-      false -> Truncate.preview(value, @value_bytes)
+      false -> Truncate.preview(value, @value_bytes, redact)
     end
   end
 
@@ -312,6 +331,20 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
 
   defp attached_names(true), do: TelemetryNames.attached_names()
   defp attached_names(false), do: []
+
+  defp warn_start_events(events) do
+    case Enum.filter(events, &(List.last(&1) == :start)) do
+      [] ->
+        :ok
+
+      starts ->
+        Logger.warning(
+          "[phoenix_dev_toolbar] Telemetry plugin: events: entries ending in :start are attached " <>
+            "as spans (:stop and :exception), so a plain event with that name is not recorded: " <>
+            Enum.map_join(starts, ", ", &inspect/1)
+        )
+    end
+  end
 
   defp warn_dropped(0), do: :ok
 

@@ -223,7 +223,7 @@ defmodule PhoenixDevToolbar.PageHelpers do
 
     Enum.each(env, fn {key, value} -> put_app_env(key, value) end)
     Store.reset()
-    Collector.attach(plugins)
+    attach_marked(plugins)
   end
 
   @doc "`with_plugins/2` with the configured plugins followed by `extra`."
@@ -235,6 +235,14 @@ defmodule PhoenixDevToolbar.PageHelpers do
   @doc "Attaches the configured plugins followed by `extra`."
   @spec attach_plugins([module() | PhoenixDevToolbar.Config.entry()]) :: :ok
   def attach_plugins(extra \\ []) do
-    Collector.attach(PhoenixDevToolbar.Application.plugins() ++ extra)
+    attach_marked(PhoenixDevToolbar.Application.plugins() ++ extra)
+  end
+
+  # Every attach resets the post-boot refresh flag: mark it done so a `visit/1`
+  # does not spawn a background refresh that runs into the next test.
+  defp attach_marked(plugins) do
+    result = Collector.attach(plugins)
+    PhoenixDevToolbar.Plugins.Telemetry.mark_refreshed()
+    result
   end
 end

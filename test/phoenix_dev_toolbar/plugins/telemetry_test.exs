@@ -36,7 +36,8 @@ defmodule PhoenixDevToolbar.Plugins.TelemetryTest do
 
   describe "collect/3" do
     test "a span is one event with its duration, its start is never recorded", %{sid: sid} do
-      attach(prefixes: [[:pdt_tel]], events: [[:pdt_tel, :work, :start]])
+      # A :start edge listed in events: logs the span warning (tested below).
+      capture_log(fn -> attach(prefixes: [[:pdt_tel]], events: [[:pdt_tel, :work, :start]]) end)
 
       {pid, _result} =
         tracked(sid, fn ->
@@ -164,6 +165,29 @@ defmodule PhoenixDevToolbar.Plugins.TelemetryTest do
       assert point_b.data.metadata[~s("user")] == ~s("u")
       assert Map.has_key?(point_b.data.metadata, :improper)
       assert exception.kind == :exception and not Map.has_key?(exception.data, :error)
+      refute Collector.quarantined?(Telemetry)
+    end
+
+    test "an exception with a malformed stacktrace is still recorded", %{sid: sid} do
+      attach(events: [[:pdt_tel, :bad, :exception]])
+
+      tracked(sid, fn ->
+        :telemetry.execute([:pdt_tel, :bad, :exception], %{duration: 1}, %{
+          kind: :error,
+          reason: :boom,
+          stacktrace: [:bad]
+        })
+
+        :telemetry.execute([:pdt_tel, :bad, :exception], %{duration: 1}, %{
+          kind: :error,
+          reason: :boom,
+          stacktrace: :nope
+        })
+      end)
+
+      assert [%Event{data: %{stacktrace: [_line]}}, %Event{data: %{stacktrace: []}}] =
+               telemetry_events(sid)
+
       refute Collector.quarantined?(Telemetry)
     end
 
@@ -369,6 +393,7 @@ defmodule PhoenixDevToolbar.Plugins.TelemetryTest do
             [prefixes: ["pdt"]],
             [exclude: :all],
             [exclude: [[]]],
+            [prefixes: [[]]],
             [metadata: [{[], [:key]}]],
             [metrics: "Mod"],
             [attached: :yes],
@@ -379,6 +404,30 @@ defmodule PhoenixDevToolbar.Plugins.TelemetryTest do
         assert {:error, message} = Telemetry.init(opts), inspect(opts)
         assert message =~ "must be" or message =~ "unknown options"
       end
+    end
+
+    test "max_events: nil is the default" do
+      assert {:ok, %{events: [[:pdt_tel, :a]]}} =
+               Telemetry.init(events: [[:pdt_tel, :a]], max_events: nil)
+    end
+
+    test "events ending in :start are warned about as spans" do
+      log =
+        capture_log(fn ->
+          assert {:ok, _config} =
+                   Telemetry.init(events: [[:pdt_tel, :job, :start], [:pdt_tel, :plain]])
+        end)
+
+      assert log =~ "[:pdt_tel, :job, :start]"
+      assert log =~ ":stop"
+      refute log =~ "[:pdt_tel, :plain]"
+
+      assert capture_log(fn -> Telemetry.init(events: [[:pdt_tel, :plain]]) end) == ""
+    end
+
+    test "badges say 1 span error, N span errors" do
+      assert [_, %{text: "1 span error"}] = Telemetry.badges(%{events: 3, exceptions: 1})
+      assert [_, %{text: "2 span errors"}] = Telemetry.badges(%{events: 3, exceptions: 2})
     end
 
     test "a metrics module that fails is a warning, not an error" do

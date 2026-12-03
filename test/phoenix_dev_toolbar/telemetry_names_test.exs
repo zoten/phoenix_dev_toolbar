@@ -83,6 +83,10 @@ defmodule PhoenixDevToolbar.TelemetryNamesTest do
       assert {[[:demo, :e1], [:demo, :e2]], 3} = resolve(events: events, max_events: 2)
     end
 
+    test "max_events: nil is the default" do
+      assert {[[:demo, :e1]], 0} = resolve(events: [[:demo, :e1]], max_events: nil)
+    end
+
     test "malformed source names are ignored" do
       assert {[[:demo, :ok]], 0} =
                resolve([prefixes: [[:demo]]], [[], "demo", [:demo, "x"], [:demo, :ok]])

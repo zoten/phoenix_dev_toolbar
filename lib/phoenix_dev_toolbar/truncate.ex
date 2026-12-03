@@ -133,7 +133,7 @@ defmodule PhoenixDevToolbar.Truncate do
       ["MyApp.Live.handle_event/2"]
 
   """
-  @spec stacktrace(Exception.stacktrace() | nil, [module()]) :: [String.t()]
+  @spec stacktrace(Exception.stacktrace() | nil | term(), [module()]) :: [String.t()]
   def stacktrace(frames, skip \\ [])
   def stacktrace(nil, _skip), do: []
   # Ecto passes the `stacktrace: true` option through for raw `query/3`.
@@ -142,6 +142,9 @@ defmodule PhoenixDevToolbar.Truncate do
   def stacktrace(frames, skip) when is_list(frames) do
     frames |> request_frames(skip) |> Enum.map(&format_frame/1)
   end
+
+  # Metadata from `:telemetry` is unchecked: anything else than a list is empty.
+  def stacktrace(_other, _skip), do: []
 
   defp request_frames(frames, skip) do
     skip = @own_frames ++ skip
@@ -269,7 +272,18 @@ defmodule PhoenixDevToolbar.Truncate do
   defp format_frame({module, fun, args, location}) when is_list(args),
     do: format_frame({module, fun, length(args), location})
 
-  defp format_frame(frame), do: frame |> Exception.format_stacktrace_entry() |> string()
+  defp format_frame({module, fun, arity, _location} = frame)
+       when is_atom(module) and is_atom(fun) and is_integer(arity),
+       do: frame |> Exception.format_stacktrace_entry() |> string()
+
+  defp format_frame({fun, args, _location} = frame) when is_function(fun) and is_list(args),
+    do: frame |> Exception.format_stacktrace_entry() |> string()
+
+  defp format_frame({fun, arity, _location} = frame) when is_function(fun) and is_integer(arity),
+    do: frame |> Exception.format_stacktrace_entry() |> string()
+
+  # Not a frame at all: bounded inspect, never a raise.
+  defp format_frame(other), do: other |> inspect_value() |> string()
 
   defp cut_after_host(frames, nil), do: frames
 
@@ -422,9 +436,16 @@ defmodule PhoenixDevToolbar.Truncate do
 
   """
   @spec sensitive_key?(term()) :: boolean()
-  def sensitive_key?(key), do: sensitive?(key, lowered_redact_keys())
+  def sensitive_key?(key), do: sensitive_key?(key, lowered_redact_keys())
 
-  defp lowered_redact_keys, do: Enum.map(redact_keys(), &(&1 |> to_string() |> String.downcase()))
+  @doc false
+  # For callers checking many keys: compute `lowered_redact_keys/0` once.
+  @spec sensitive_key?(term(), [String.t()]) :: boolean()
+  def sensitive_key?(key, redact), do: sensitive?(key, redact)
+
+  @doc false
+  @spec lowered_redact_keys() :: [String.t()]
+  def lowered_redact_keys, do: Enum.map(redact_keys(), &(&1 |> to_string() |> String.downcase()))
 
   defp prune(_value, budget, _keys) when budget <= 0, do: {@cut, 0}
 

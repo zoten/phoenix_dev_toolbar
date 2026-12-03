@@ -21,7 +21,8 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
   @dom_limit 500
   @filter_limit 128
   @rescan_timeout 5_000
-  @title_names 50
+  @listed_names 50
+  @span_edges [:start, :stop, :exception]
   @discovery_tick_ms 1000
 
   @impl Phoenix.LiveComponent
@@ -35,11 +36,10 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
        rescan: nil,
        discovery: nil,
        discovered: [],
-       covered: 0,
+       covered: [],
+       rescan_silent: false,
        tick: 0,
-       rescan_again: false,
-       pinned: MapSet.new(),
-       held: MapSet.new()
+       rescan_again: false
      )
      |> assign_names(configured_names())}
   end
@@ -68,14 +68,31 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
   @impl Phoenix.LiveComponent
   def handle_event("filter", %{"name" => name}, socket) when is_binary(name) do
     filter = name |> String.slice(0, @filter_limit) |> String.trim()
-    {:noreply, socket |> assign(:filter, filter) |> refilter()}
+    {:noreply, socket |> clear_notice() |> assign(:filter, filter) |> refilter()}
   end
 
   def handle_event("filter", _params, socket), do: {:noreply, socket}
 
-  def handle_event("rescan", _params, socket), do: {:noreply, rescan(socket)}
+  def handle_event("clear_filter", _params, socket),
+    do: {:noreply, socket |> clear_notice() |> assign(:filter, "") |> refilter()}
 
-  def handle_event("discover", _params, socket), do: {:noreply, start_discovery(socket)}
+  def handle_event("rescan", _params, socket), do: {:noreply, rescan(socket, false)}
+
+  def handle_event("discover", _params, socket),
+    do: {:noreply, socket |> clear_notice() |> start_discovery()}
+
+  # Drops the list; the tick token moves on so a late tick does not refill it.
+  def handle_event("clear_discovery", _params, socket) do
+    :ok = Discovery.stop(self())
+
+    {:noreply,
+     assign(socket,
+       discovery: nil,
+       discovered: [],
+       covered: [],
+       tick: socket.assigns.tick + 1
+     )}
+  end
 
   def handle_event("stop_discovery", _params, socket) do
     :ok = Discovery.stop(self())
@@ -84,13 +101,14 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
 
   # By its dotted name, not its row: the list re-sorts while discovery runs.
   # Matched against the names found, so no atom comes from the client.
-  def handle_event("pin", %{"name" => dotted}, socket) when is_binary(dotted) do
-    names = for {name, _count} <- socket.assigns.discovered, dotted(name) == dotted, do: name
-    {:noreply, pin(socket, names)}
-  end
+  def handle_event("pin", %{"name" => dotted}, socket) when is_binary(dotted),
+    do: {:noreply, pin(socket, rows_named(socket, dotted))}
+
+  def handle_event("unpin", %{"name" => dotted}, socket) when is_binary(dotted),
+    do: {:noreply, unpin(socket, rows_named(socket, dotted))}
 
   def handle_event("pin_all", _params, socket),
-    do: {:noreply, pin(socket, Enum.map(socket.assigns.discovered, &elem(&1, 0)))}
+    do: {:noreply, pin(socket, Enum.filter(socket.assigns.discovered, &attachable?/1))}
 
   def handle_event(_event, _params, socket), do: {:noreply, socket}
 
@@ -100,12 +118,24 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
 
   def handle_info(_message, socket), do: socket
 
-  # A pin made while a rescan runs is applied by one more rescan after it.
-  defp rescan(%{assigns: %{rescan: :running}} = socket), do: assign(socket, :rescan_again, true)
+  defp rows_named(socket, dotted),
+    do: for(%{key: ^dotted} = row <- socket.assigns.discovered, do: row)
 
-  defp rescan(socket) do
+  # "Rescanned" only follows the Rescan button: a pin or unpin shows in its row.
+  defp clear_notice(%{assigns: %{rescan: :done}} = socket), do: assign(socket, :rescan, nil)
+  defp clear_notice(socket), do: socket
+
+  # A pin made while a rescan runs is applied by one more rescan after it.
+  defp rescan(%{assigns: %{rescan: :running}} = socket, silent?) do
+    assign(socket,
+      rescan_again: true,
+      rescan_silent: silent? and socket.assigns.rescan_silent
+    )
+  end
+
+  defp rescan(socket, silent?) do
     socket
-    |> assign(rescan: :running, rescan_again: false, held: MapSet.new())
+    |> assign(rescan: :running, rescan_again: false, rescan_silent: silent?)
     |> start_async(:rescan, fn ->
       {Collector.refresh_detached(Plugins.Telemetry, @rescan_timeout), configured_names()}
     end)
@@ -114,13 +144,26 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
   # Pinned names are attached until the node restarts (ADR 18).
   defp pin(socket, []), do: socket
 
-  defp pin(socket, names) do
-    :ok = Plugins.Telemetry.pin(Enum.map(names, &pin_name/1))
-    rescan(socket)
+  defp pin(socket, rows) do
+    :ok = Plugins.Telemetry.pin(Enum.map(rows, & &1.pin))
+    settle(socket)
   end
 
-  defp pin_name({name, _count}), do: name
-  defp pin_name(name), do: name
+  # A configured name stays attached: the refresh only drops the pinned ones.
+  defp unpin(socket, []), do: socket
+
+  defp unpin(socket, rows) do
+    names = Enum.flat_map(rows, &[&1.pin | TelemetryNames.expand(&1.pin)])
+    :ok = Plugins.Telemetry.unpin(Enum.uniq(names))
+    settle(socket)
+  end
+
+  defp settle(socket) do
+    socket
+    |> clear_notice()
+    |> rescan(true)
+    |> attached(MapSet.new(configured_names()))
+  end
 
   ## Discovery (OTP 27+, one on the node at a time)
 
@@ -150,8 +193,43 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
 
   # Phoenix and VM events, and names another plugin collects, have their own
   # tabs: attaching them here would record nothing (the collector yields).
-  defp covered?({name, _count}),
+  defp covered?(%{pin: name}),
     do: TelemetryNames.denied?(name) or Collector.collected_by_other?(name, Plugins.Telemetry)
+
+  # One row per name, and one per span: :start, :stop and :exception of a base
+  # collapse into it. Attaching a span pins base ++ [:stop] (expand adds
+  # :exception). Its calls are the finished ones (:stop + :exception), or the
+  # :start count when larger (calls still running, or a stop not yet seen).
+  defp rows(names) do
+    {edges, plain} = Enum.split_with(names, fn {name, _} -> List.last(name) in @span_edges end)
+
+    spans =
+      edges
+      |> Enum.group_by(&base/1, fn {name, count} -> {List.last(name), count} end)
+      |> Enum.map(fn {base, counts} ->
+        errors = Keyword.get(counts, :exception, 0)
+        done = Keyword.get(counts, :stop, 0) + errors
+
+        %{
+          key: dotted(base),
+          pin: Enum.concat(base, [:stop]),
+          span?: true,
+          count: max(done, Keyword.get(counts, :start, 0)),
+          errors: errors
+        }
+      end)
+
+    plain =
+      for {name, count} <- plain,
+          do: %{key: dotted(name), pin: name, span?: false, count: count, errors: 0}
+
+    for row <- spans ++ plain,
+        do: Map.merge(row, %{state: :open, detach?: false})
+  end
+
+  defp base({name, _count}), do: Enum.drop(name, -1)
+
+  defp attachable?(row), do: row.state == :open and not row.detach?
 
   # One polling chain: a tick from an earlier run carries a stale token.
   defp maybe_tick(socket, true) do
@@ -180,19 +258,19 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
       %{running?: running?} = status ->
         socket = maybe_tick(socket, running?)
         configured = MapSet.new(configured_names())
-        {covered, names} = Enum.split_with(status.names, &covered?/1)
+        {covered, shown} = status.names |> rows() |> Enum.split_with(&covered?/1)
 
         socket
-        |> assign(discovery: status, discovered: names, covered: length(covered))
+        |> assign(discovery: status, discovered: shown, covered: Enum.map(covered, & &1.key))
         |> attached(configured)
     end
   end
 
   @impl Phoenix.LiveComponent
-  def handle_async(:rescan, {:ok, {:ok, names}}, socket),
-    do:
-      {:noreply,
-       socket |> assign(:rescan, :done) |> assign_names(names) |> repin(names) |> again()}
+  def handle_async(:rescan, {:ok, {:ok, names}}, socket) do
+    done = if socket.assigns.rescan_silent, do: nil, else: :done
+    {:noreply, socket |> assign(:rescan, done) |> assign_names(names) |> repin(names) |> again()}
+  end
 
   def handle_async(:rescan, {:ok, {{:error, reason}, _names}}, socket),
     do: {:noreply, socket |> assign(:rescan, {:error, rescan_error(reason)}) |> again()}
@@ -200,25 +278,36 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
   def handle_async(:rescan, {:exit, reason}, socket),
     do: {:noreply, socket |> assign(:rescan, {:error, Exception.format_exit(reason)}) |> again()}
 
-  defp again(%{assigns: %{rescan_again: true}} = socket), do: rescan(socket)
+  defp again(%{assigns: %{rescan_again: true}} = socket),
+    do: rescan(socket, socket.assigns.rescan_silent)
+
   defp again(socket), do: socket
 
   defp repin(socket, names), do: attached(socket, MapSet.new(names))
 
   # Attached, or pinned yet left out (max_events:, exclude:): told apart once
   # no rescan is pending, so a pin being applied is not reported as dropped.
+  # `detach?`: the row's name is a pin, so the Detach button applies; a name
+  # attached by configuration has no action.
   defp attached(socket, configured) do
-    names = for {name, _count} <- socket.assigns.discovered, do: name
-    {pinned, open} = Enum.split_with(names, &attached?(&1, configured))
-    pins = MapSet.new(Plugins.Telemetry.pins())
+    pins = Plugins.Telemetry.pins()
+    settled? = socket.assigns.rescan != :running
 
-    held =
-      case socket.assigns.rescan do
-        :running -> []
-        _settled -> Enum.filter(open, &(&1 in pins))
+    rows =
+      for row <- socket.assigns.discovered do
+        detach? = Enum.any?(TelemetryNames.expand(row.pin), &(&1 in pins))
+
+        state =
+          cond do
+            attached?(row.pin, configured) -> :attached
+            settled? and detach? -> :held
+            true -> :open
+          end
+
+        %{row | state: state, detach?: detach?}
       end
 
-    assign(socket, pinned: MapSet.new(pinned), held: MapSet.new(held))
+    assign(socket, :discovered, rows)
   end
 
   defp rescan_error(:not_attached), do: "the Telemetry plugin is not attached"
@@ -250,8 +339,15 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
             phx-debounce="200"
           />
         </form>
-        <span id="pdt-telemetry-attached" class="pdt-hint" title={@attached_title}>
-          {@attached_count} names attached
+        <details id="pdt-telemetry-attached" class="pdt-details pdt-telemetry__attached">
+          <summary>{@attached_count} names attached</summary>
+          <ul id="pdt-telemetry-attached-names" class="pdt-telemetry__names">
+            <li :for={name <- @attached_names}><code>{name}</code></li>
+          </ul>
+          <p :if={@attached_more > 0} class="pdt-hint">and {@attached_more} more</p>
+        </details>
+        <span :if={@other_count > 0} id="pdt-telemetry-attached-other" class="pdt-hint">
+          {@other_count} shown in other tabs
         </span>
         <button
           id="pdt-telemetry-rescan"
@@ -280,15 +376,27 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
         discovery={@discovery}
         discovered={@discovered}
         covered={@covered}
-        pinned={@pinned}
-        held={@held}
         live_view?={is_pid(@page.owner)}
         target={@myself}
       />
+      <h3 id="pdt-telemetry-events-heading" class="pdt-telemetry__heading">Events</h3>
       <ul id="pdt-telemetry-events" class="pdt-list" phx-update="stream">
         <li id="pdt-telemetry-empty" class="pdt-list__empty">
-          No telemetry events yet. Only events fired in this page's processes, or in tasks
-          they started, are shown.
+          <%= if @filter == "" do %>
+            No telemetry events yet. Only events fired in this page's processes, or in tasks
+            they started, are shown.
+          <% else %>
+            No events match <code>{@filter}</code>.
+            <button
+              id="pdt-telemetry-filter-clear"
+              type="button"
+              class="pdt-button pdt-button--small"
+              phx-click="clear_filter"
+              phx-target={@myself}
+            >
+              Clear filter
+            </button>
+          <% end %>
         </li>
         <li
           :for={{id, event} <- @streams.telemetry}
@@ -332,9 +440,7 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
 
   attr :discovery, :any, required: true
   attr :discovered, :list, required: true
-  attr :covered, :integer, required: true
-  attr :pinned, :any, required: true
-  attr :held, :any, required: true
+  attr :covered, :list, required: true
   attr :live_view?, :boolean, required: true
   attr :target, :any, required: true
 
@@ -375,9 +481,31 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
             Discover events
           </button>
       <% end %>
-      <span :if={@covered > 0} id="pdt-telemetry-discovery-covered" class="pdt-hint">
-        {@covered} more names (Phoenix, Ecto, other plugins) are shown in their own tabs.
-      </span>
+      <button
+        :if={@discovered != [] or @covered != [] or running?(@discovery)}
+        id="pdt-telemetry-discovery-clear"
+        type="button"
+        class="pdt-button pdt-button--small"
+        phx-click="clear_discovery"
+        phx-target={@target}
+      >
+        Clear
+      </button>
+      <details
+        :if={@covered != []}
+        id="pdt-telemetry-discovery-covered"
+        class="pdt-details pdt-telemetry__attached"
+      >
+        <summary>
+          {covered_note(length(@covered))}
+        </summary>
+        <ul class="pdt-telemetry__names">
+          <li :for={name <- Enum.take(@covered, listed())}><code>{name}</code></li>
+        </ul>
+        <p :if={length(@covered) > listed()} class="pdt-hint">
+          and {length(@covered) - listed()} more
+        </p>
+      </details>
       <span
         :if={match?({:error, _}, @discovery)}
         id="pdt-telemetry-discovery-error"
@@ -394,41 +522,47 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
     >
       <ul id="pdt-telemetry-discovered" class="pdt-list">
         <li
-          :for={{{name, count}, index} <- Enum.with_index(@discovered)}
+          :for={{row, index} <- Enum.with_index(@discovered)}
           id={"pdt-telemetry-discovered-#{index}"}
           class="pdt-row"
           data-pdt-row="discovered"
-          data-pdt-name={dotted(name)}
-          data-pdt-count={count}
-          data-pdt-pinned={MapSet.member?(@pinned, name)}
-          data-pdt-held={MapSet.member?(@held, name)}
+          data-pdt-name={row.key}
+          data-pdt-span={row.span?}
+          data-pdt-count={row.count}
+          data-pdt-errors={row.errors > 0 && row.errors}
+          data-pdt-pinned={row.state == :attached}
+          data-pdt-held={row.state == :held}
         >
           <div class="pdt-row__head">
-            <code>{dotted(name)}</code>
-            <span class="pdt-tag">{calls(count)}</span>
-            <span :if={MapSet.member?(@pinned, name)} class="pdt-tag">attached</span>
-            <span
-              :if={MapSet.member?(@held, name)}
-              class="pdt-tag"
-              title="Pinned, but max_events: is full or exclude: drops it"
-            >
-              not attached
+            <code>{row.key}</code>
+            <%!-- Tags that come and go stay inside one wrapper: the patch never
+                 moves the button after them, and moving it would drop focus. --%>
+            <span class="pdt-telemetry__tags">
+              <span :if={row.span?} class="pdt-tag">span</span>
+              <span class="pdt-tag">{calls(row.count)}</span>
+              <span :if={row.errors > 0} class="pdt-tag pdt-tag--warn">{errors(row.errors)}</span>
+              <span :if={row.state == :attached} class="pdt-tag">attached</span>
+              <span :if={row.state == :held} class="pdt-tag">
+                not attached: max_events or exclude
+              </span>
             </span>
+            <%!-- One element per row whose label flips, so keyboard focus stays on it.
+                 A name attached by configuration has no action and never had one. --%>
             <button
-              :if={not MapSet.member?(@pinned, name) and not MapSet.member?(@held, name)}
-              id={"pdt-telemetry-pin-#{index}"}
+              :if={row.detach? or row.state == :open}
+              id={"pdt-telemetry-row-action-#{index}"}
               type="button"
               class="pdt-button pdt-button--small"
-              phx-click="pin"
-              phx-value-name={dotted(name)}
+              phx-click={if(row.detach?, do: "unpin", else: "pin")}
+              phx-value-name={row.key}
               phx-target={@target}
             >
-              Attach
+              {if(row.detach?, do: "Detach", else: "Attach")}
             </button>
           </div>
         </li>
       </ul>
-      <div class="pdt-snapshot-bar">
+      <div :if={Enum.any?(@discovered, &attachable?/1)} class="pdt-snapshot-bar">
         <button
           id="pdt-telemetry-pin-all"
           type="button"
@@ -440,19 +574,34 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
         </button>
         <span class="pdt-hint">Attached until the server restarts: keep them with this config.</span>
       </div>
-      <details class="pdt-details" open>
+      <details :if={to_add(@discovered) != []} class="pdt-details">
         <summary>config</summary>
+        <p class="pdt-hint">Add these to events: to keep them after a restart</p>
         <pre id="pdt-telemetry-config">{config_line(@discovered)}</pre>
       </details>
     </div>
     """
   end
 
+  defp listed, do: @listed_names
+
+  defp covered_note(1), do: "1 more name (Phoenix, Ecto, other plugins) is shown in its own tab"
+
+  defp covered_note(n),
+    do: "#{n} more names (Phoenix, Ecto, other plugins) are shown in their own tabs"
+
   defp calls(1), do: "1 call"
   defp calls(count), do: "#{count} calls"
 
+  defp errors(1), do: "1 error"
+  defp errors(count), do: "#{count} errors"
+
+  # Not attached by configuration: pins vanish at a restart.
+  defp to_add(discovered),
+    do: Enum.reject(discovered, &(&1.state == :attached and not &1.detach?))
+
   defp config_line(discovered),
-    do: "events: " <> inspect(Enum.map(discovered, &elem(&1, 0)), limit: :infinity)
+    do: inspect(Enum.map(to_add(discovered), & &1.pin), limit: :infinity)
 
   defp running?(%{running?: true}), do: true
   defp running?(_discovery), do: false
@@ -488,12 +637,17 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
     end
   end
 
-  # A count and the first names only: up to max_events names (twice that
-  # with spans) would otherwise sit in the assigns.
+  # Counts and the first names only: up to max_events names (twice that with
+  # spans) would otherwise sit in the assigns. Names the collector gives to
+  # another plugin are never recorded here: counted apart.
   defp assign_names(socket, names) do
+    {other, mine} = Enum.split_with(names, &Collector.collected_by_other?(&1, Plugins.Telemetry))
+
     assign(socket,
-      attached_count: length(names),
-      attached_title: names |> Enum.take(@title_names) |> Enum.map_join("\n", &dotted/1)
+      attached_count: length(mine),
+      attached_names: mine |> Enum.take(listed()) |> Enum.map(&dotted/1),
+      attached_more: max(length(mine) - listed(), 0),
+      other_count: length(other)
     )
   end
 

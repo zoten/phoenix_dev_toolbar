@@ -483,6 +483,10 @@ input:focus-visible, textarea:focus-visible { outline-offset: 0; }
 .pdt-telemetry__discovered { border-block-end: 1px solid var(--pdt-border); }
 .pdt-telemetry__discovered > .pdt-list { max-block-size: 13rem; overflow: auto; }
 .pdt-telemetry__discovered > .pdt-details { padding: 0 12px 8px; }
+.pdt-telemetry__heading { margin: 0; padding: 6px 12px 2px; font-size: 0.75rem; color: var(--pdt-muted); border-block-start: 1px solid var(--pdt-border); }
+.pdt-telemetry__tags { display: flex; flex: none; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.pdt-telemetry__attached { margin: 0; }
+.pdt-telemetry__names { margin: 2px 0 0; padding: 0 0 0 16px; max-block-size: 10rem; overflow: auto; list-style: none; }
 
 /* LiveView tab: sub-tabs, profiler table, diff and push tags */
 

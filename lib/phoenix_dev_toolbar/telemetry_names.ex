@@ -44,7 +44,7 @@ defmodule PhoenixDevToolbar.TelemetryNames do
       |> Enum.reject(&(&1 == []))
       |> Enum.uniq()
 
-    max = Keyword.get(opts, :max_events, @max_events)
+    max = opts[:max_events] || @max_events
     names = groups |> Enum.take(max) |> Enum.concat() |> Enum.uniq()
     {names, max(length(groups) - max, 0)}
   end

@@ -32,8 +32,10 @@ host emits are not listed anywhere complete.
 | `metadata:` | `[]` | per prefix allowlist of metadata keys, the longest matching prefix wins |
 | `max_events:` | `200` | most names attached, a span counting once |
 
-`init/1` validates them (unknown keys, empty names and non-atom names are
-errors, ADR 05: logged, never raised at boot).
+`init/1` validates them (unknown keys, empty names or prefixes and non-atom
+names are errors, ADR 05: logged, never raised at boot; `max_events: nil` is
+the default). An `events:` entry ending in `:start` logs a warning: it is
+attached as a span, so a plain event with that name is not recorded.
 
 **Name resolution** (`TelemetryNames.resolve/2`, at attach and refresh only,
 never in a handler):
@@ -73,9 +75,11 @@ LiveView events stay in their tabs.
 
 Badges: "N telemetry" (info), "N span errors" (error).
 
-**The tab** lists the events oldest first (a stream, 500 rows in the DOM),
-with a name filter, the number of names attached (the first 50 in a title)
-and Rescan.
+**The tab** lists the events oldest first under an "Events" heading (a
+stream, 500 rows in the DOM), with a name filter (its own empty state and a
+Clear filter button) and Rescan ("Rescanned" shows after the button only).
+The attached count leaves out names another plugin records ("M shown in
+other tabs") and opens to list the names (first 50).
 
 **Discovery (OTP 27+).** "Discover events" traces the page's LiveView
 (`@page.owner`) and what it spawns (`set_on_spawn`) with a trace session of
@@ -90,11 +94,16 @@ its own (`TelemetryDiscovery`, never the global tracer, ADR 11):
 - The actions policy and the protected set apply (ADR 10): the tab is an
   internal panel and gets the actions context.
 - Names other tabs cover (deny prefixes, collected by another plugin) are
-  counted, not listed. Each name has Attach, plus Attach all and the
-  `events:` line to keep them in config. Attached names are pins in
-  persistent_term (at most 200), merged into `events:` by `init/1` and
-  applied with a refresh; a restart forgets them. A pin that `max_events:` or
-  `exclude:` drops shows "not attached".
+  set apart in a collapsed list. A span's edges are one row (calls, errors).
+  A row's single button toggles Attach and Detach, so focus stays on it; a
+  name attached by configuration has none. Attach all attaches the rest; the
+  config block (closed) prints only the names configuration does not attach,
+  spans as their `:stop`. Clear drops the list.
+- Attached names are pins in persistent_term (at most 200), merged into
+  `events:` by `init/1` and applied with a refresh; Detach or a restart drops
+  them (a name configuration also covers stays attached). A pin that
+  `max_events:` or `exclude:` drops says "not attached: max_events or
+  exclude".
 - On OTP 26 a note replaces the button.
 
 **Read API and MCP.** `Report.telemetry/2` (`name:`, `kind:`, `children:`),
@@ -103,8 +112,9 @@ its own (`TelemetryDiscovery`, never the global tracer, ADR 11):
 
 **Row attributes** (ADR 14): telemetry rows carry `data-pdt-kind`,
 `data-pdt-name` (dotted) and `data-pdt-error`; discovered rows
-(`data-pdt-row="discovered"`, no sid or seq) carry `data-pdt-name`,
-`data-pdt-count`, `data-pdt-pinned` and `data-pdt-held`.
+(`data-pdt-row="discovered"`, no sid or seq, one per span) carry
+`data-pdt-name` (a span's dotted base), `data-pdt-span`, `data-pdt-count`,
+`data-pdt-errors`, `data-pdt-pinned` and `data-pdt-held`.
 
 ## Consequences
 

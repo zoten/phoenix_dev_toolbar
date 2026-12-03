@@ -62,6 +62,15 @@ defmodule PhoenixDevToolbar.TruncateTest do
   end
 
   describe "stacktrace/1" do
+    test "is total: frames that are not frames are inspected, a non-list is empty" do
+      assert [line] = Truncate.stacktrace([:bad])
+      assert line =~ ":bad"
+      assert [_one, _two] = Truncate.stacktrace([{:x, 1}, "junk"])
+      assert Truncate.stacktrace(:not_a_list) == []
+      assert [line] = Truncate.stacktrace([String.duplicate("x", 10_000)])
+      assert byte_size(line) <= 1_100
+    end
+
     test "drops toolbar and telemetry frames and keeps at most 10" do
       own = [
         {PhoenixDevToolbar.Collector, :handle, 4, [file: ~c"lib/collector.ex", line: 1]},
