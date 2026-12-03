@@ -1,0 +1,179 @@
+# Telemetry plugin plan
+
+The toolbar already ties every event fired in a tracked process (or a `$callers`
+child) to its page and LiveView callback span (ADR 02). Today only the built-in
+plugins use that, for a fixed list of events. This batch adds an opt-in
+`PhoenixDevToolbar.Plugins.Telemetry` that records any `:telemetry` event or span
+the host names: its own spans, Req/Finch, Swoosh, Oban inserts, Ash actions. It
+answers "what did this click do" on one timeline, and gives the same answer to
+agents through the Report API and MCP.
+
+`:telemetry` has no wildcard attach, so the hard part is knowing which names to
+attach. Three sources feed the list (config, the host's `Telemetry.Metrics`
+module, handlers already attached), plus an OTP 27 discovery mode that traces
+which events tracked processes actually emit.
+
+One task per commit, tests first, ADRs edited in place, one CHANGELOG line each.
+Combined reviewer for T2 (runs in host processes) and T5 (tracing).
+
+## Decisions
+
+- **Opt-in, not in `:defaults`**: `plugins: [:defaults, {PhoenixDevToolbar.Plugins.Telemetry, opts}]`.
+- **New ADR 18** "Telemetry Plugin" (area: plugins). ADR 05 gets a short
+  paragraph on name resolution and the claimed set; ADR 02 a line that the
+  plugin follows its attribution rules unchanged.
+- **Options** (validated in `init/1`, never raising at boot, ADR 05 rules):
+
+  | Option | Default | Meaning |
+  |---|---|---|
+  | `events:` | `[]` | exact event names |
+  | `prefixes:` | `[]` | match names found by the sources below, e.g. `[:my_app]` |
+  | `metrics:` | `nil` | a host module with `metrics/0` (`Telemetry.Metrics`) |
+  | `attached:` | `true` | also scan `:telemetry.list_handlers([])` at attach |
+  | `exclude:` | `[]` | names or prefixes never attached |
+  | `metadata:` | `[]` | per prefix allowlist of metadata keys, `[{[:my_app], [:user_id, :plan]}]` |
+  | `max_events:` | `200` | cap on attached names |
+
+- **Never attached**: names claimed by an earlier plugin in the list (Ecto
+  queries, LiveView and router events), and the built-in deny prefixes
+  `[:phoenix]`, `[:vm]`, `[:telemetry_poller]`, `[:phoenix_dev_toolbar]`.
+- **Spans**: a `:start` whose `:stop` is also attached is not recorded. `:stop`
+  and `:exception` are recorded with `duration` and `started_at = at - duration`.
+  Nesting is rebuilt in the panel by time containment per pid, not in the
+  handler. Plain `execute` events are points.
+- **Event shape**: `Event.new(:telemetry, kind, data, duration: ...)` with
+  `kind` in `:span | :exception | :point`, `data`: `name` (the list, atoms
+  already exist), `pid`, `measurements` (numbers only, at most 8 keys),
+  `metadata` (see Risks), `started_at`. Per plugin store cap from ADR 03 applies.
+
+## Tasks
+
+### T1: name resolution (`lib/phoenix_dev_toolbar/plugins/telemetry.ex`, new `telemetry_names.ex`)
+
+- Pure module `PhoenixDevToolbar.TelemetryNames` (`@moduledoc false`):
+  `resolve(opts, claimed, sources)` returns `{names, dropped}`, where
+  `sources` is the list of candidate names (metrics module, attached handlers,
+  discovery pins). Applies prefixes, `exclude:`, deny prefixes, `claimed`, uniq,
+  and `max_events:` (dropped count is logged once).
+- `metrics:` read with `try` around `mod.metrics/0`; each metric's `event_name`
+  read with `Map.get/2` on the struct (no `Telemetry.Metrics` dependency).
+  A `:last_value` on `[:vm, ...]` is filtered by the deny list anyway.
+- The claimed set: `Collector.attach/1` resolves plugins in configuration order
+  and hands the names already taken to plugins that ask for them. The seam is
+  internal (an optional private callback or a field in the config the collector
+  fills before `telemetry_events/1`), no public behaviour change. Pick the
+  smaller one and document it in ADR 05.
+- Tests first: `test/phoenix_dev_toolbar/telemetry_names_test.exs` (prefix
+  matching, deny, exclude, claimed, cap, a `metrics/0` that raises, a metric
+  without `event_name`).
+
+### T2: collection (plugin `collect/3`, combined review)
+
+- `telemetry_events/1` returns the resolved names; `collect/3` builds the event.
+- Metadata: if an allowlist matches the name, only those keys; else every key
+  except the deny keys (`:conn`, `:socket`, `:telemetry_span_context`,
+  `:repo`, `:query`, `:params`, `:stacktrace`), at most 12 keys, each value
+  through `Truncate.inspect_value/2` with the tight limits, map capped at 1 KB.
+  Values are redacted with the existing `redact:` setting.
+- `:exception` keeps `Truncate.banner/2` and `Truncate.stacktrace/2` of `kind`,
+  `reason`, `stacktrace`.
+- Tests: `test/phoenix_dev_toolbar/plugins/telemetry_test.exs`: a span inside a
+  tracked process is recorded once with its span id; a `Task.async` child is
+  attributed as `:caller`; an untracked process records nothing; a huge
+  metadata value is truncated; a `:start` is skipped when `:stop` is attached;
+  an ecto query name in `events:` is not recorded twice. Read through the
+  public `Store` API, unique handler ids, detach in `on_exit/1`.
+
+### T3: panel tab (`lib/phoenix_dev_toolbar/panels/telemetry.ex`)
+
+- One tab "Telemetry": events grouped by LiveView callback span (reuse the
+  grouping the LiveView panel uses for callbacks), nested by time per pid,
+  each row: name, duration, a bar relative to the callback, metadata on
+  expand. Filter box by name prefix. Streams only, ids from `seq`.
+- Badges: count of spans and exceptions (`:error` level when exceptions > 0).
+- Empty state explains the opt-in and shows the config line.
+- `data-pdt-*` row attributes (ADR 14). LiveView test of the whole tab with
+  fixture events.
+
+### T4: Report and MCP (ADR 13, 15)
+
+- `Report.telemetry(target, opts)`: events with name, kind, duration, span,
+  metadata; `name_prefix:` filter; newest page by default. Spans also summed
+  per name into `summary/2` (count, total_us) when the plugin is attached.
+- MCP `page_telemetry`: `sid`/`path`, `prefix`, `limit`, through the existing
+  cap and `offset` (ADR 15). `Report.markdown/2` gets a "Telemetry" table when
+  present. Update `usage-rules.md` and the report skill.
+- Tests: `report_test.exs`, `mcp/tools_test.exs`.
+
+### T5: discovery mode (OTP 27+, `lib/phoenix_dev_toolbar/telemetry_discovery.ex`, combined review)
+
+- A toolbar child only when the plugin is attached and `:trace` is available
+  (same gate as `Tracer`, ADR 11). Panel button "Discover events" on the
+  current page: traces calls to `:telemetry.execute/3` (local pattern, so
+  `:telemetry.span/3` is caught) in a trace session on the page's tracked pids
+  with `set_on_spawn`, using the `arity` flag and a match spec that returns only
+  the event name: the tracer never receives measurements or metadata.
+- Collects distinct names with counts, at most 500 names; stops after 30 s, on
+  Stop, when the panel goes away; destroys the session on every stop and on its
+  own exit. One discovery on the node at a time; follows `actions:` and the
+  protected set (ADR 10).
+- Result: a list with a "Pin" checkbox and a "Copy config" button that prints
+  the `events:`/`prefixes:` lines. Pins attach for the running node only
+  (re-run `Collector.attach/1` with pins merged, bounded by `max_events:`);
+  restart forgets them, the copied config keeps them.
+- On OTP 26 the button is replaced by a note.
+- Tests: tagged `:otp27`, skipped below; one page emits `[:demo, :pricing]`
+  spans, discovery returns the name and count, session destroyed after stop
+  (assert via `:trace.session_info/1`).
+
+### T6: harness, docs, media
+
+- `dev.exs`: a demo LiveView event that runs
+  `:telemetry.span([:demo, :pricing], ...)` around a `Task.async` and fires a
+  plain `[:demo, :cart, :add]` event; harness config enables the plugin with
+  `prefixes: [[:demo]]`.
+- ADR 18 written, ADR README row, next free number 19; ADR 05, 02 notes; roadmap
+  line; CHANGELOG lines; guide section in `guides/writing-a-plugin.md` pointing
+  to it as "before writing a plugin, try the Telemetry plugin".
+- Screenshot `media/telemetry-tab.png` (1440x900, bottom dock), linked in README.
+
+## Risks
+
+- **Hot path cost**: handlers on the new names run in every emitting process.
+  Untracked processes pay the ADR 02 early exit (two `Process.get/1` plus caller
+  lookups); no extra work before attribution. High frequency events (Finch
+  `:recv`, Broadway) cost one store insert each when tracked: bounded by the
+  per plugin cap, and `max_events:` bounds the handler count. Add the plugin to
+  the pending hot path benchmark (`bench/`).
+- **Never raise**: the plugin's `collect/3` runs inside the collector's
+  `try`/`catch`; metadata access uses `Map.get/2` on maps only (metadata may be
+  any term from a misbehaving library: guard `is_map/1`).
+- **Memory bounds**: metadata capped per key and per event, measurements numbers
+  only, store per plugin cap, discovery 500 names and 30 s, pins bounded by
+  `max_events:`. Event names are atoms the emitter already created: never build
+  atoms from `prefixes:` strings (config is terms, not strings).
+- **Production footprint**: nothing new outside `enabled?/0`; the plugin is a
+  config entry, discovery a child started only when enabled. The `metrics:`
+  module is host code called at attach in dev only, wrapped in `try`.
+- **Host conflicts**: discovery uses a trace session, never the global tracer
+  (`dbg`, `recon` keep working). Tracing copies nothing but the event name.
+  No new JS beyond the panel's own; no host CSS.
+- **Attribution limits**: work handed to another process without `$callers`
+  (a `GenServer.call` into a cache, an Oban job running later, PubSub
+  subscribers) is not shown. The tab's empty and help text says so, ADR 18
+  lists it under Open limits.
+- **Duplicates**: names claimed by earlier plugins are dropped (T1); the deny
+  prefixes cover the endpoint events the Request plugin measures by its plug.
+- **Public API and docs**: new public plugin module with `@moduledoc`, options
+  table, example config; `Report.telemetry/2` with `@doc`/`@spec`; MCP tool
+  description and hints. CHANGELOG lines.
+- **Tests and CI**: `:otp27` tag for discovery; run `agent-tools/ci-min.sh`
+  (OTP 26 row) before pushing T5 and T2.
+
+## Open questions
+
+- The claimed set seam in T1 (private callback vs. collector-filled config).
+- Should spans also show inside the LiveView tab's callback rows (a count per
+  callback), or stay in their own tab only? Start with their own tab.
+- `:telemetry_registry` (`telemetry_event` attributes) as a fourth source:
+  few libraries declare them; deferred.
