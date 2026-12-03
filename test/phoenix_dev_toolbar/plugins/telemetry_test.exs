@@ -253,6 +253,57 @@ defmodule PhoenixDevToolbar.Plugins.TelemetryTest do
     end
   end
 
+  describe "refresh" do
+    setup do
+      id = {__MODULE__, :late}
+      on_exit(fn -> :telemetry.detach(id) end)
+      %{late: id}
+    end
+
+    defp attach_late(id),
+      do: :ok = :telemetry.attach(id, [:pdt_tel, :late], fn _, _, _, _ -> :ok end, nil)
+
+    test "picks up a handler attached after boot and records its event", %{sid: sid, late: id} do
+      attach(prefixes: [[:pdt_tel]])
+      assert [] = :telemetry.list_handlers([:pdt_tel, :late])
+      attach_late(id)
+
+      assert :ok = Collector.refresh(Telemetry)
+
+      tracked(sid, fn -> :telemetry.execute([:pdt_tel, :late], %{}, %{}) end)
+      assert [%Event{data: %{name: [:pdt_tel, :late]}}] = telemetry_events(sid)
+    end
+
+    test "keeps the other plugins' handlers and configs", %{late: id} do
+      Collector.attach([Echo, {Telemetry, events: [[:pdt_tel, :kept]], prefixes: [[:pdt_tel]]}])
+      [kept] = :telemetry.list_handlers([:pdt_tel, :kept])
+      attach_late(id)
+
+      :ok = Collector.refresh(Telemetry)
+
+      assert [^kept] = :telemetry.list_handlers([:pdt_tel, :kept])
+      assert [{Echo, _config}, {Telemetry, %{events: events}}] = Collector.plugins()
+      assert [:pdt_tel, :late] in events
+      assert [%{id: {Collector, [:pdt_test, :echo]}}] = :telemetry.list_handlers([:pdt_test, :echo])
+    end
+
+    test "a plugin that is not attached is an error" do
+      Collector.attach([Echo])
+      assert {:error, :not_attached} = Collector.refresh(Telemetry)
+    end
+
+    test "after_boot refreshes once, in the background", %{late: id} do
+      attach(prefixes: [[:pdt_tel]])
+      attach_late(id)
+      Telemetry.reset_after_boot()
+      on_exit(&Telemetry.reset_after_boot/0)
+
+      assert :ok = Telemetry.after_boot()
+
+      wait_until(fn -> length(:telemetry.list_handlers([:pdt_tel, :late])) == 2 end)
+    end
+  end
+
   describe "init/1" do
     test "rejects malformed options with a message" do
       for opts <- [

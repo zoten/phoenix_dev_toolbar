@@ -40,6 +40,7 @@ defmodule PhoenixDevToolbar.Collector do
 
   @plugins_key {Collector, :plugins}
   @configs_key {Collector, :configs}
+  @attached_key {Collector, :attached}
   @host_roots_key {Collector, :host_roots}
   @stack_args_key {Collector, :stack_args}
 
@@ -133,28 +134,88 @@ defmodule PhoenixDevToolbar.Collector do
     )
 
     attached = Enum.flat_map(plugins, &attachable/1)
-    configs = Enum.map(attached, fn {plugin, _id, config, _events} -> {plugin, config} end)
-    :persistent_term.put(@plugins_key, configs)
-
-    :persistent_term.put(
-      @configs_key,
-      Map.new(attached, fn {plugin, id, config, _events} -> {plugin, {id, config}} end)
-    )
+    store_attached(attached)
 
     # The handler config holds module names only: `:telemetry` copies it into
     # every emitting process, tracked or not. Configs are read from
     # persistent_term (no copy) once a process is known to be tracked.
+    Enum.each(handlers(attached), fn {event, event_plugins} ->
+      :ok = :telemetry.attach({Collector, event}, event, &Collector.handle_event/4, event_plugins)
+    end)
+  end
+
+  @doc """
+  Runs `plugin`'s `init/1` and `telemetry_events/1` again with the options it
+  was attached with, and re-attaches only the handlers whose plugin lists
+  changed: the others keep running. For a plugin whose names depend on the
+  running system (the Telemetry plugin, ADR 18). A quarantined plugin stays
+  quarantined. Serialized: concurrent calls run one after the other.
+  """
+  @spec refresh(module()) :: :ok | {:error, :not_attached | :init_failed}
+  def refresh(plugin) do
+    :global.trans({{Collector, :refresh}, self()}, fn -> do_refresh(plugin) end, [node()])
+  end
+
+  defp do_refresh(plugin) do
+    attached = :persistent_term.get(@attached_key, [])
+
+    with {^plugin, _id, _config, _events, opts} <-
+           List.keyfind(attached, plugin, 0, :not_attached),
+         {:ok, id, config, events} <- start(plugin, opts) do
+      attached = List.keyreplace(attached, plugin, 0, {plugin, id, config, events, opts})
+      store_attached(attached)
+      reattach(handlers(attached))
+    else
+      :not_attached -> {:error, :not_attached}
+      :skip ->
+        Logger.warning("[phoenix_dev_toolbar] #{inspect(plugin)} keeps its previous events")
+        {:error, :init_failed}
+    end
+  end
+
+  defp reattach(wanted) do
+    current =
+      for %{id: {Collector, event}, config: event_plugins} <- :telemetry.list_handlers([]),
+          into: %{},
+          do: {event, event_plugins}
+
+    for {event, _event_plugins} <- current, not Map.has_key?(wanted, event) do
+      _ = :telemetry.detach({Collector, event})
+    end
+
+    for {event, event_plugins} <- wanted, Map.get(current, event) != event_plugins do
+      _ = :telemetry.detach({Collector, event})
+      :ok = :telemetry.attach({Collector, event}, event, &Collector.handle_event/4, event_plugins)
+    end
+
+    :ok
+  end
+
+  defp store_attached(attached) do
+    :persistent_term.put(@attached_key, attached)
+
+    :persistent_term.put(
+      @plugins_key,
+      Enum.map(attached, fn {plugin, _id, config, _events, _opts} -> {plugin, config} end)
+    )
+
+    :persistent_term.put(
+      @configs_key,
+      Map.new(attached, fn {plugin, id, config, _events, _opts} -> {plugin, {id, config}} end)
+    )
+  end
+
+  defp handlers(attached) do
     attached
-    |> Enum.flat_map(fn {plugin, _id, _config, events} -> Enum.map(events, &{&1, plugin}) end)
+    |> Enum.flat_map(fn {plugin, _id, _config, events, _opts} ->
+      Enum.map(events, &{&1, plugin})
+    end)
     |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
     |> Map.new(fn {event, event_plugins} -> {event, yield_shared(event_plugins)} end)
     # Session tracking needs the mount event, and spans the callback
     # boundaries, even when no plugin asks for them.
     |> then(fn by_event ->
       Enum.reduce(Map.keys(@span_edges), by_event, &Map.put_new(&2, &1, []))
-    end)
-    |> Enum.each(fn {event, event_plugins} ->
-      :ok = :telemetry.attach({Collector, event}, event, &Collector.handle_event/4, event_plugins)
     end)
   end
 
@@ -175,7 +236,7 @@ defmodule PhoenixDevToolbar.Collector do
     release(plugin)
 
     case start(plugin, opts) do
-      {:ok, id, config, events} -> [{plugin, id, config, events}]
+      {:ok, id, config, events} -> [{plugin, id, config, events, opts}]
       :skip -> []
     end
   end

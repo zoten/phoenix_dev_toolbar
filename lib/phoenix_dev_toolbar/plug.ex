@@ -128,6 +128,7 @@ defmodule PhoenixDevToolbar.Plug do
   alias PhoenixDevToolbar.OriginCheck
   alias PhoenixDevToolbar.PageLookup
   alias PhoenixDevToolbar.PanelSocket
+  alias PhoenixDevToolbar.Plugins
   alias PhoenixDevToolbar.Session
   alias PhoenixDevToolbar.Store
   alias Plug.Conn
@@ -394,6 +395,7 @@ defmodule PhoenixDevToolbar.Plug do
     session = Store.new_session(Session.new(:request, path: conn.request_path))
     Attribution.track(session.sid)
     McpHint.announce(conn, opts.path)
+    Plugins.Telemetry.after_boot()
 
     conn
     |> Conn.put_private(:phoenix_dev_toolbar, %{

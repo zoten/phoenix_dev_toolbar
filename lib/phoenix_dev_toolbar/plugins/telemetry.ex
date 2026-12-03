@@ -42,8 +42,10 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
 
   use PhoenixDevToolbar.Plugin, id: :telemetry, name: "Telemetry"
 
+  alias PhoenixDevToolbar.Collector
   alias PhoenixDevToolbar.Context
   alias PhoenixDevToolbar.Event
+  alias PhoenixDevToolbar.Plugins.Telemetry
   alias PhoenixDevToolbar.TelemetryNames
   alias PhoenixDevToolbar.Truncate
 
@@ -58,6 +60,7 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
   @error_keys [:kind, :reason, :stacktrace]
   # Entries walked past the ones kept, to skip the dropped keys.
   @walk_slack 8
+  @refreshed {Telemetry, :refreshed}
 
   @impl PhoenixDevToolbar.Plugin
   def init(opts) do
@@ -77,6 +80,39 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
 
   @impl PhoenixDevToolbar.Plugin
   def telemetry_events(%{events: events}), do: events
+
+  @doc false
+  # Once per boot, from the plug on the first tracked request: the host has
+  # started by then, so the handlers it attached in its own `start/2` can be
+  # found. One `:persistent_term.get/2` afterwards. The refresh runs in a bare
+  # process (no `$callers`), never in the request.
+  @spec after_boot() :: :ok
+  def after_boot do
+    case :persistent_term.get(@refreshed, false) do
+      true -> :ok
+      false -> first_refresh()
+    end
+  end
+
+  defp first_refresh do
+    :persistent_term.put(@refreshed, true)
+
+    case List.keymember?(Collector.plugins(), Telemetry, 0) do
+      true ->
+        _pid = spawn(fn -> Collector.refresh(Telemetry) end)
+        :ok
+
+      false ->
+        :ok
+    end
+  end
+
+  @doc false
+  @spec reset_after_boot() :: :ok
+  def reset_after_boot do
+    _ = :persistent_term.erase(@refreshed)
+    :ok
+  end
 
   @impl PhoenixDevToolbar.Plugin
   def collect(event, {measurements, metadata}, %Context{config: config}) do
