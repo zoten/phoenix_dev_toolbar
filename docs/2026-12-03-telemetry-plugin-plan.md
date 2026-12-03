@@ -77,7 +77,10 @@ Combined reviewer for T2 (runs in host processes) and T5 (tracing).
 - Metadata: if an allowlist matches the name, only those keys; else every key
   except the deny keys (`:conn`, `:socket`, `:telemetry_span_context`,
   `:repo`, `:query`, `:params`, `:stacktrace`), at most 12 keys, each value
-  through `Truncate.inspect_value/2` with the tight limits, map capped at 1 KB.
+  through `Truncate.preview/2` capped at 256 bytes (about 4 KB per event at
+  most), sensitive keys shown as `"[REDACTED]"`. The host's map is walked
+  entry by entry (never copied whole), the longest matching allowlist prefix
+  wins, measurements drop `duration` and the time stamps.
   Values are redacted with the existing `redact:` setting.
 - `:exception` keeps `Truncate.banner/2` and `Truncate.stacktrace/2` of `kind`,
   `reason`, `stacktrace`.
@@ -162,6 +165,14 @@ Combined reviewer for T2 (runs in host processes) and T5 (tracing).
 - **Host conflicts**: discovery uses a trace session, never the global tracer
   (`dbg`, `recon` keep working). Tracing copies nothing but the event name.
   No new JS beyond the panel's own; no host CSS.
+- **Boot timing**: `attach/1` runs before the host application starts, so
+  `attached: true` misses handlers the host attaches in its own `start/2`
+  (reporters, library loggers). Documented in the moduledoc; a one-shot
+  re-resolve after boot or a Rescan button is an open question. The host's
+  `metrics/0` runs in its own process with a 1 s timeout.
+- **Quarantine**: the yield is static: when the plugin that owns a shared
+  event is quarantined, the event is not recorded by the Telemetry plugin
+  either. ADR 18 Open limits.
 - **Attribution limits**: work handed to another process without `$callers`
   (a `GenServer.call` into a cache, an Oban job running later, PubSub
   subscribers) is not shown. The tab's empty and help text says so, ADR 18
@@ -178,5 +189,7 @@ Combined reviewer for T2 (runs in host processes) and T5 (tracing).
 
 - Should spans also show inside the LiveView tab's callback rows (a count per
   callback), or stay in their own tab only? Start with their own tab.
+- Boot timing: re-resolve names once after the host boots (first tracked
+  request, in the background), a Rescan button in the tab (T3), or both.
 - `:telemetry_registry` (`telemetry_event` attributes) as a fourth source:
   few libraries declare them; deferred.

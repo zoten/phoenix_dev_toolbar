@@ -14,6 +14,7 @@ defmodule PhoenixDevToolbar.TelemetryNames do
   # Never attached, even when listed: the toolbar must not record itself.
   @own [:phoenix_dev_toolbar]
   @max_events 200
+  @metrics_timeout 1_000
 
   @doc """
   The names to attach and how many were dropped by `max_events:`. Explicit
@@ -34,23 +35,56 @@ defmodule PhoenixDevToolbar.TelemetryNames do
           not denied?(name),
           do: name
 
-    names =
+    # A span's :stop and :exception count as one name against max_events.
+    groups =
       (Keyword.get(opts, :events, []) ++ matched)
-      |> Enum.flat_map(&expand/1)
-      |> Enum.reject(&(List.starts_with?(&1, @own) or excluded?(&1, exclude)))
+      |> Enum.map(fn name ->
+        Enum.reject(expand(name), &(List.starts_with?(&1, @own) or excluded?(&1, exclude)))
+      end)
+      |> Enum.reject(&(&1 == []))
       |> Enum.uniq()
 
     max = Keyword.get(opts, :max_events, @max_events)
-    {Enum.take(names, max), max(length(names) - max, 0)}
+    names = groups |> Enum.take(max) |> Enum.concat() |> Enum.uniq()
+    {names, max(length(groups) - max, 0)}
   end
 
-  @doc "The event names of a `Telemetry.Metrics` style module's `metrics/0`."
-  @spec metric_names(module()) :: {:ok, [name()]} | {:error, String.t()}
-  def metric_names(module) do
+  @doc """
+  The event names of a `Telemetry.Metrics` style module's `metrics/0`. Runs
+  it in a process of its own with a timeout: it is host code, called while
+  the host boots.
+  """
+  @spec metric_names(module(), timeout()) :: {:ok, [name()]} | {:error, String.t()}
+  def metric_names(module, timeout \\ @metrics_timeout) do
     case Code.ensure_loaded?(module) and function_exported?(module, :metrics, 0) do
-      true -> {:ok, for(%{event_name: name} <- module.metrics(), name?(name), do: name)}
+      true -> run_metrics(module, timeout)
       false -> {:error, "#{inspect(module)} does not define metrics/0"}
     end
+  end
+
+  defp run_metrics(module, timeout) do
+    parent = self()
+
+    {pid, ref} =
+      spawn_monitor(fn -> send(parent, {:pdt_metrics, self(), read_metrics(module)}) end)
+
+    receive do
+      {:pdt_metrics, ^pid, result} ->
+        Process.demonitor(ref, [:flush])
+        result
+
+      {:DOWN, ^ref, :process, ^pid, reason} ->
+        {:error, "#{inspect(module)}.metrics/0 exited: #{inspect(reason, limit: 5)}"}
+    after
+      timeout ->
+        Process.demonitor(ref, [:flush])
+        Process.exit(pid, :kill)
+        {:error, "#{inspect(module)}.metrics/0 did not return within #{timeout} ms"}
+    end
+  end
+
+  defp read_metrics(module) do
+    {:ok, for(%{event_name: name} <- module.metrics(), name?(name), do: name)}
   catch
     kind, reason ->
       {:error, "#{inspect(module)}.metrics/0 failed: " <> Exception.format_banner(kind, reason)}

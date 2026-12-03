@@ -54,14 +54,15 @@ defmodule PhoenixDevToolbar.Plugins.TelemetryTest do
 
       tracked(sid, fn ->
         try do
-          :telemetry.span([:pdt_tel, :work], %{}, fn -> raise ArgumentError, "nope" end)
+          :telemetry.span([:pdt_tel, :work], %{}, fn -> String.to_integer("nope") end)
         rescue
           ArgumentError -> :ok
         end
       end)
 
       assert [%Event{kind: :exception, data: data}] = telemetry_events(sid)
-      assert data.error =~ "nope"
+      assert data.error =~ "ArgumentError"
+      assert [_frame | _] = data.stacktrace
       refute Map.has_key?(data.metadata, :stacktrace)
     end
 
@@ -133,10 +134,75 @@ defmodule PhoenixDevToolbar.Plugins.TelemetryTest do
       assert [%Event{data: %{metadata: %{sku: ~s("A1")} = stored}}] = telemetry_events(sid)
       assert map_size(stored) == 1
     end
+
+    test "odd but legal payloads are recorded and never quarantine the plugin", %{sid: sid} do
+      attach(events: [[:pdt_tel, :odd], [:pdt_tel, :odd_span, :exception]])
+
+      tracked(sid, fn ->
+        # The handler is called directly with payloads :telemetry.execute/3 would refuse.
+        [handler] = :telemetry.list_handlers([:pdt_tel, :odd])
+        handler.function.([:pdt_tel, :odd], :not_a_map, [:not, :a, :map], handler.config)
+
+        :telemetry.execute([:pdt_tel, :odd], %{}, %{
+          "api_token" => "secret",
+          "user" => "u",
+          struct: URI.parse("http://x"),
+          improper: [1 | 2]
+        })
+
+        :telemetry.execute([:pdt_tel, :odd_span, :exception], %{duration: 1}, %{})
+      end)
+
+      assert [point_a, point_b, exception] = telemetry_events(sid)
+      assert point_a.data.metadata == %{} and point_a.data.measurements == %{}
+      assert point_b.data.metadata[~s("api_token")] == ~s("[REDACTED]")
+      assert point_b.data.metadata[~s("user")] == ~s("u")
+      assert Map.has_key?(point_b.data.metadata, :improper)
+      assert exception.kind == :exception and not Map.has_key?(exception.data, :error)
+      refute Collector.quarantined?(Telemetry)
+    end
+
+    test "a big value does not cut the small values next to it", %{sid: sid} do
+      attach(events: [[:pdt_tel, :mixed]])
+      big = for _ <- 1..50, do: Enum.to_list(1..50)
+
+      tracked(sid, fn -> :telemetry.execute([:pdt_tel, :mixed], %{}, %{a: big, b: 1, c: "ok"}) end)
+
+      assert [%Event{data: %{metadata: %{b: "1", c: ~s("ok")}}}] = telemetry_events(sid)
+    end
+
+    test "time stamps and the duration are not kept as measurements", %{sid: sid} do
+      attach(events: [[:pdt_tel, :timed, :stop]])
+
+      tracked(sid, fn ->
+        :telemetry.execute(
+          [:pdt_tel, :timed, :stop],
+          %{duration: 5, monotonic_time: 1, system_time: 2, bytes: 10},
+          %{}
+        )
+      end)
+
+      assert [%Event{data: %{measurements: %{bytes: 10} = measurements}}] = telemetry_events(sid)
+      assert map_size(measurements) == 1
+    end
+
+    test "the longest matching allowlist prefix wins", %{sid: sid} do
+      attach(
+        events: [[:pdt_tel, :cart, :add]],
+        metadata: [{[:pdt_tel], [:user]}, {[:pdt_tel, :cart], [:sku]}]
+      )
+
+      tracked(sid, fn ->
+        :telemetry.execute([:pdt_tel, :cart, :add], %{}, %{sku: "A1", user: "u"})
+      end)
+
+      assert [%Event{data: %{metadata: %{sku: ~s("A1")} = stored}}] = telemetry_events(sid)
+      assert map_size(stored) == 1
+    end
   end
 
   describe "attach" do
-    test "a name another plugin collects is left to it, in any order", %{sid: sid} do
+    test "a name another plugin collects is left to it, in any order" do
       for plugins <- [
             [Echo, {Telemetry, events: [[:pdt_test, :echo]]}],
             [{Telemetry, events: [[:pdt_test, :echo]]}, Echo]
@@ -149,8 +215,6 @@ defmodule PhoenixDevToolbar.Plugins.TelemetryTest do
 
         assert [%Event{plugin: :echo}] = Store.events(sid)
       end
-
-      _ = sid
     end
 
     test "names come from a metrics module" do
@@ -158,6 +222,26 @@ defmodule PhoenixDevToolbar.Plugins.TelemetryTest do
 
       assert [_handler] = :telemetry.list_handlers([:pdt_tel, :from_metrics, :stop])
       assert [_handler] = :telemetry.list_handlers([:pdt_tel, :from_metrics, :exception])
+    end
+
+    test "names come from handlers attached elsewhere" do
+      id = {__MODULE__, :elsewhere}
+      :ok = :telemetry.attach(id, [:pdt_tel, :elsewhere], fn _, _, _, _ -> :ok end, nil)
+      on_exit(fn -> :telemetry.detach(id) end)
+
+      attach(prefixes: [[:pdt_tel]])
+
+      assert [_ours, _theirs] = :telemetry.list_handlers([:pdt_tel, :elsewhere])
+    end
+
+    test "excluded names are not attached" do
+      attach(
+        events: [[:pdt_tel, :kept], [:pdt_tel, :noisy, :tick]],
+        exclude: [[:pdt_tel, :noisy]]
+      )
+
+      assert [_handler] = :telemetry.list_handlers([:pdt_tel, :kept])
+      assert [] = :telemetry.list_handlers([:pdt_tel, :noisy, :tick])
     end
 
     test "names past max_events are dropped with a warning" do
@@ -175,6 +259,8 @@ defmodule PhoenixDevToolbar.Plugins.TelemetryTest do
             [events: [:not_a_name]],
             [prefixes: ["pdt"]],
             [exclude: :all],
+            [exclude: [[]]],
+            [metadata: [{[], [:key]}]],
             [metrics: "Mod"],
             [attached: :yes],
             [metadata: [{[:pdt], ["key"]}]],

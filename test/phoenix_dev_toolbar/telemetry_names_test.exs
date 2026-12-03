@@ -14,6 +14,10 @@ defmodule PhoenixDevToolbar.TelemetryNamesTest do
     end
   end
 
+  defmodule SlowMetrics do
+    def metrics, do: Process.sleep(:infinity)
+  end
+
   defmodule RaisingMetrics do
     def metrics, do: raise("boom")
   end
@@ -68,6 +72,11 @@ defmodule PhoenixDevToolbar.TelemetryNamesTest do
                )
     end
 
+    test "a span counts once against max_events" do
+      assert {[[:x, :stop], [:x, :exception]], 1} =
+               resolve(events: [[:x, :start], [:x, :stop], [:y]], max_events: 1)
+    end
+
     test "max_events caps the list and reports how many were dropped" do
       events = for i <- 1..5, do: [:demo, :"e#{i}"]
 
@@ -89,6 +98,11 @@ defmodule PhoenixDevToolbar.TelemetryNamesTest do
     test "a metrics/0 that raises is an error, not a crash" do
       assert {:error, message} = TelemetryNames.metric_names(RaisingMetrics)
       assert message =~ "boom"
+    end
+
+    test "a metrics/0 that does not return in time is an error" do
+      assert {:error, message} = TelemetryNames.metric_names(SlowMetrics, 50)
+      assert message =~ "did not return"
     end
 
     test "a module without metrics/0 is an error" do

@@ -8,7 +8,7 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
         plugins: [
           :defaults,
           {PhoenixDevToolbar.Plugins.Telemetry,
-           prefixes: [[:my_app], [:finch]], metrics: MyAppWeb.Telemetry}
+           prefixes: [[:my_app]], metrics: MyAppWeb.Telemetry, events: [[:finch, :request, :stop]]}
         ]
 
   An event is recorded when it fires in a page's process, or in a process it
@@ -16,8 +16,10 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
   a GenServer, a job running later) is not attributed to the page.
 
   `:telemetry` has no wildcard attach: `prefixes:` match the names the toolbar
-  can find at boot, from the `metrics:` module and from the handlers already
-  attached. List names a prefix does not find in `events:`.
+  can find when it starts, from the `metrics:` module and from the handlers
+  already attached. The toolbar starts before the host application, so
+  handlers the host attaches in its own `start/2` are not seen yet: list
+  those names in `events:`.
 
   ## Options
 
@@ -26,9 +28,10 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
     * `:metrics`: a module with `metrics/0` (a `Telemetry.Metrics` list): its event names are candidates
     * `:attached`: also take the names other handlers are attached to (default `true`)
     * `:exclude`: names or prefixes never attached
-    * `:metadata`: per prefix allowlist of metadata keys, e.g. `[{[:my_app], [:user_id, :plan]}]`;
-      without one, up to 12 keys are kept, minus heavy ones such as `:conn` and `:socket`
-    * `:max_events`: the most names attached (default 200)
+    * `:metadata`: per prefix allowlist of metadata keys, e.g. `[{[:my_app], [:user_id, :plan]}]`
+      (the longest matching prefix wins); without one, up to 12 keys are kept, minus heavy
+      ones such as `:conn` and `:socket`
+    * `:max_events`: the most names attached, a span counting once (default 200)
 
   A span (`:start`, `:stop`, `:exception`) is attached on its `:stop` and
   `:exception` only, and recorded once with its duration. Events the other
@@ -53,13 +56,15 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
   # Heavy or already shown elsewhere: never copied out of the host's process.
   @drop_keys [:conn, :socket, :telemetry_span_context, :repo, :query, :params, :stacktrace]
   @error_keys [:kind, :reason, :stacktrace]
+  # Entries walked past the ones kept, to skip the dropped keys.
+  @walk_slack 8
 
   @impl PhoenixDevToolbar.Plugin
   def init(opts) do
     with :ok <- known(opts),
          :ok <- names(opts, :events, &event_name?/1),
          :ok <- names(opts, :prefixes, &atoms?/1),
-         :ok <- names(opts, :exclude, &atoms?/1),
+         :ok <- names(opts, :exclude, &event_name?/1),
          :ok <- metrics(opts[:metrics]),
          :ok <- boolean(opts, :attached),
          :ok <- allowlist(opts[:metadata]),
@@ -104,45 +109,95 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
 
   defp duration(_kind, _measurements), do: nil
 
+  # Event.duration has the duration; time stamps are noise in a row.
+  @skip_measurements [:duration, :monotonic_time, :system_time]
+
   defp measurements(measurements) when is_map(measurements) do
     measurements
-    |> Enum.filter(fn {key, value} -> is_atom(key) and is_number(value) end)
-    |> Enum.take(@measurement_keys)
+    |> first(@measurement_keys, &measurement?/1)
     |> Map.new()
   end
 
   defp measurements(_other), do: %{}
 
+  defp measurement?({key, value}),
+    do: is_atom(key) and is_number(value) and key not in @skip_measurements
+
   defp metadata(event, kind, metadata, allowlists) when is_map(metadata) do
     metadata
     |> select(event, kind, allowlists)
-    |> Enum.take(@metadata_keys)
-    |> Map.new()
-    |> Truncate.redact()
-    |> Map.new(fn {key, value} -> {key(key), Truncate.preview(value, @value_bytes)} end)
+    |> Map.new(fn {key, value} -> {key(key), value(key, value)} end)
   end
 
   defp metadata(_event, _kind, _metadata, _allowlists), do: %{}
 
+  # Walks at most @metadata_keys entries plus the dropped ones it meets: the
+  # host's metadata map is never copied whole.
   defp select(metadata, event, kind, allowlists) do
-    case Enum.find(allowlists, fn {prefix, _keys} -> List.starts_with?(event, prefix) end) do
-      {_prefix, keys} -> Map.take(metadata, keys)
-      nil -> Map.drop(metadata, drop_keys(kind))
+    case allowlist(event, allowlists) do
+      nil ->
+        drop = drop_keys(kind)
+        first(metadata, @metadata_keys, fn {key, _value} -> key not in drop end)
+
+      keys ->
+        for key <- Enum.take(keys, @metadata_keys),
+            {:ok, value} <- [Map.fetch(metadata, key)],
+            do: {key, value}
     end
   end
 
-  # On an exception, kind and reason become the banner instead.
+  # The longest matching prefix wins.
+  defp allowlist(event, allowlists) do
+    allowlists
+    |> Enum.filter(fn {prefix, _keys} -> List.starts_with?(event, prefix) end)
+    |> Enum.max_by(fn {prefix, _keys} -> length(prefix) end, fn -> {nil, nil} end)
+    |> elem(1)
+  end
+
+  # Up to `n` entries passing `keep?`, walking at most `n + @walk_slack` entries.
+  defp first(map, n, keep?), do: map |> :maps.iterator() |> first(n, n + @walk_slack, keep?, [])
+
+  defp first(_iterator, 0, _walk, _keep?, acc), do: acc
+  defp first(_iterator, _n, 0, _keep?, acc), do: acc
+
+  defp first(iterator, n, walk, keep?, acc) do
+    case :maps.next(iterator) do
+      :none ->
+        acc
+
+      {key, value, next} ->
+        case keep?.({key, value}) do
+          true -> first(next, n - 1, walk - 1, keep?, [{key, value} | acc])
+          false -> first(next, n, walk - 1, keep?, acc)
+        end
+    end
+  end
+
+  # On an exception, kind, reason and stacktrace are shown as the error.
   defp drop_keys(:exception), do: @error_keys ++ @drop_keys
   defp drop_keys(_kind), do: @drop_keys
+
+  defp value(key, value) do
+    case Truncate.sensitive_key?(key) do
+      true -> ~s("[REDACTED]")
+      false -> Truncate.preview(value, @value_bytes)
+    end
+  end
 
   defp key(key) when is_atom(key), do: key
   defp key(key), do: key |> Truncate.inspect_value() |> Truncate.string(64)
 
-  defp put_error(data, :exception, %{kind: kind, reason: reason})
-       when kind in [:error, :exit, :throw],
-       do: Map.put(data, :error, Truncate.banner(kind, reason))
+  defp put_error(data, :exception, %{kind: kind, reason: reason} = metadata)
+       when kind in [:error, :exit, :throw] do
+    data
+    |> Map.put(:error, Truncate.banner(kind, reason))
+    |> Map.put(:stacktrace, stacktrace(metadata))
+  end
 
   defp put_error(data, _kind, _metadata), do: data
+
+  defp stacktrace(%{stacktrace: frames}) when is_list(frames), do: Truncate.stacktrace(frames)
+  defp stacktrace(_metadata), do: []
 
   # Attach time only: the metrics module is host code, called once.
   defp sources(opts) do
@@ -220,7 +275,7 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
       {:error,
        "metadata must be a list of {prefix, [key]} with atom keys, got: #{inspect(other, limit: 5)}"}
 
-  defp allowlist_entry?({prefix, keys}), do: atoms?(prefix) and atoms?(keys)
+  defp allowlist_entry?({prefix, keys}), do: event_name?(prefix) and atoms?(keys)
   defp allowlist_entry?(_other), do: false
 
   defp max_events(nil), do: :ok

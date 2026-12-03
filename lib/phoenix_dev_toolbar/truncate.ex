@@ -409,6 +409,21 @@ defmodule PhoenixDevToolbar.Truncate do
     pruned |> inspect_value(@change_inspect) |> string(bytes)
   end
 
+  @doc """
+  Whether a key's name matches the redact list (case insensitive, on its
+  first bytes): show its value as `"#{@redacted}"`. Keys that are not atoms
+  or binaries never match.
+
+      iex> PhoenixDevToolbar.Truncate.sensitive_key?(:api_token)
+      true
+
+      iex> PhoenixDevToolbar.Truncate.sensitive_key?("user_id")
+      false
+
+  """
+  @spec sensitive_key?(term()) :: boolean()
+  def sensitive_key?(key), do: sensitive?(key, lowered_redact_keys())
+
   defp lowered_redact_keys, do: Enum.map(redact_keys(), &(&1 |> to_string() |> String.downcase()))
 
   defp prune(_value, budget, _keys) when budget <= 0, do: {@cut, 0}
