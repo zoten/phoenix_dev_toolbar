@@ -180,10 +180,10 @@ defmodule PhoenixDevToolbar.CollectorTest do
     assert [%Event{plugin: :bad_events}] = Store.events(sid)
   end
 
-  test "the handler config holds module names only, never plugin configs" do
+  test "the handler config is nil: nothing is copied into emitting processes" do
     Collector.attach([{Configured, label: String.duplicate("x", 1000)}])
 
-    assert [%{config: [Configured]}] = :telemetry.list_handlers(@event)
+    assert [%{config: nil}] = :telemetry.list_handlers(@event)
   end
 
   test "garbage entries given to attach/1 directly are skipped" do

@@ -51,6 +51,34 @@ defmodule PhoenixDevToolbar.TelemetryPanelTest do
     assert has_element?(panel, ~s([data-pdt-row="telemetry"]))
   end
 
+  test "an active filter applies to events that arrive after it" do
+    {host, sid} = visit("/demo")
+    panel = open_tab(sid, "telemetry")
+    panel |> form("#pdt-telemetry-filter", %{"name" => "checkout"}) |> render_change()
+
+    enqueue(host)
+    flush(panel)
+    refute has_element?(panel, ~s([data-pdt-row="telemetry"]))
+
+    panel |> form("#pdt-telemetry-filter", %{"name" => ""}) |> render_change()
+
+    assert [_row] =
+             panel
+             |> render()
+             |> LazyHTML.from_fragment()
+             |> LazyHTML.query(~s([data-pdt-row="telemetry"]))
+             |> Enum.to_list()
+  end
+
+  test "the attached count reads the names a refresh made elsewhere", %{late: id} do
+    :ok = :telemetry.attach(id, [:pdt_tel_panel, :late], fn _, _, _, _ -> :ok end, nil)
+    :ok = PhoenixDevToolbar.Collector.refresh(Telemetry)
+
+    panel = open_tab("/demo", "telemetry")
+
+    assert has_element?(panel, "#pdt-telemetry-attached", "3 names attached")
+  end
+
   test "Rescan attaches names found since boot", %{late: id} do
     {_host, sid} = visit("/demo")
     panel = open_tab(sid, "telemetry")

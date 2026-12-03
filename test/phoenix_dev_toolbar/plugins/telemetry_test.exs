@@ -12,6 +12,7 @@ defmodule PhoenixDevToolbar.Plugins.TelemetryTest do
   alias PhoenixDevToolbar.Session
   alias PhoenixDevToolbar.Store
   alias PhoenixDevToolbar.TestPlugins.Echo
+  alias PhoenixDevToolbar.TestPlugins.Flipping
 
   defmodule Metrics do
     def metrics, do: [%{event_name: [:pdt_tel, :from_metrics, :stop]}]
@@ -289,6 +290,46 @@ defmodule PhoenixDevToolbar.Plugins.TelemetryTest do
                :telemetry.list_handlers([:pdt_test, :echo])
     end
 
+    test "a refresh after detach finds nothing attached and attaches nothing", %{late: id} do
+      attach(prefixes: [[:pdt_tel]])
+      attach_late(id)
+      Collector.detach()
+
+      assert {:error, :not_attached} = Collector.refresh(Telemetry)
+      assert [] = for(%{id: {Collector, _}} = h <- :telemetry.list_handlers([]), do: h)
+    end
+
+    test "a refresh whose init fails keeps the previous events and configs" do
+      Collector.attach([Flipping])
+      before = Collector.plugins()
+      Flipping.fail!()
+      on_exit(&Flipping.reset/0)
+
+      log = capture_log(fn -> assert {:error, :init_failed} = Collector.refresh(Flipping) end)
+
+      assert log =~ "keeps its previous events"
+      refute log =~ "is disabled"
+      assert Collector.plugins() == before
+      assert [_handler] = :telemetry.list_handlers([:pdt_test, :flipping])
+    end
+
+    test "a name no plugin wants anymore is detached, the others stay", %{late: id} do
+      attach_late(id)
+      attach(prefixes: [[:pdt_tel]], events: [[:pdt_tel, :kept]])
+      assert [_, _] = :telemetry.list_handlers([:pdt_tel, :late])
+      :telemetry.detach(id)
+
+      :ok = Collector.refresh(Telemetry)
+
+      assert [] = :telemetry.list_handlers([:pdt_tel, :late])
+      assert [_handler] = :telemetry.list_handlers([:pdt_tel, :kept])
+    end
+
+    test "refresh_detached returns the refresh result" do
+      Collector.attach([Echo])
+      assert {:error, :not_attached} = Collector.refresh_detached(Telemetry, 1_000)
+    end
+
     test "a plugin that is not attached is an error" do
       Collector.attach([Echo])
       assert {:error, :not_attached} = Collector.refresh(Telemetry)
@@ -303,6 +344,17 @@ defmodule PhoenixDevToolbar.Plugins.TelemetryTest do
       assert :ok = Telemetry.after_boot()
 
       wait_until(fn -> length(:telemetry.list_handlers([:pdt_tel, :late])) == 2 end)
+    end
+
+    test "after_boot spawns once until the next attach" do
+      Collector.attach([Echo])
+      on_exit(&Telemetry.reset_after_boot/0)
+
+      assert :ok = Telemetry.after_boot()
+      assert :persistent_term.get({Telemetry, :refreshed}, false)
+
+      attach(events: [[:pdt_tel, :kept]])
+      refute :persistent_term.get({Telemetry, :refreshed}, false)
     end
   end
 

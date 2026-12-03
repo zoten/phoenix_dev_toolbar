@@ -94,8 +94,13 @@ Combined reviewer for T2 (runs in host processes) and T5 (tracing).
 ### T3: refresh and panel tab
 
 - T3a, `Collector.refresh/1`: re-runs one plugin's `init/1` with its stored
-  options and re-attaches only the handlers whose plugin lists changed;
-  serialized with `:global.trans/3`, a quarantined plugin stays quarantined.
+  options. Handlers carry a nil config; the event to plugins map lives in
+  persistent_term (read only once a process is tracked), so a refresh swaps
+  the map, attaches the gained events and detaches the dropped ones, never
+  touching a kept handler (no window where a mount is missed). `attach/1`,
+  `refresh/1` and `detach/0` share one `:global.trans/3` lock; the panel's
+  Rescan runs it in an unlinked process (`refresh_detached/2`). A quarantined
+  plugin stays quarantined; `attach/1` re-arms the after-boot refresh.
   The plug calls `Plugins.Telemetry.after_boot/0` on tracked requests: once
   per boot it spawns a bare process (no `$callers`) that refreshes.
 - T3b, `lib/phoenix_dev_toolbar/panels/telemetry.ex`: a flat stream, oldest
@@ -178,6 +183,9 @@ Combined reviewer for T2 (runs in host processes) and T5 (tracing).
   (reporters, library loggers). Documented in the moduledoc; a one-shot
   re-resolve after boot or a Rescan button is an open question. The host's
   `metrics/0` runs in its own process with a 1 s timeout.
+- **Rescan cost**: each refresh does a few `persistent_term.put/2` (a global
+  scan each). Guarded per panel, not across tabs: acceptable in dev, ADR 18
+  Open limits.
 - **Quarantine**: the yield is static: when the plugin that owns a shared
   event is quarantined, the event is not recorded by the Telemetry plugin
   either. ADR 18 Open limits.

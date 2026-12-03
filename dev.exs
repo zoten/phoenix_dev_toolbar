@@ -52,7 +52,8 @@ Application.put_env(:phoenix_dev_toolbar, :plugins, [
   PhoenixDevToolbar.Plugins.Cluster,
   {PhoenixDevToolbar.Plugins.Eval, allow: :eval},
   # Opt-in (ADR 18): the Events page's checkout span and the quote its task emits.
-  {PhoenixDevToolbar.Plugins.Telemetry, events: [[:demo, :checkout, :stop], [:demo, :pricing, :quote]]}
+  {PhoenixDevToolbar.Plugins.Telemetry,
+   events: [[:demo, :checkout, :stop], [:demo, :pricing, :quote]]}
 ])
 
 defmodule Demo.Repo do

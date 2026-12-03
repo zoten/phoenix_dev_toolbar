@@ -13,19 +13,23 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
 
   @dom_limit 500
   @filter_limit 128
+  @rescan_timeout 5_000
+  @title_names 50
 
   @impl Phoenix.LiveComponent
   def mount(socket) do
     {:ok,
      socket
      |> stream_configure(:telemetry, dom_id: &"pdt-telemetry-#{&1.seq}")
-     |> assign(filter: "", upto: 0, rescan: nil, attached: nil)}
+     |> assign(filter: "", upto: 0, rescan: nil)
+     |> assign_names(configured_names())}
   end
 
   @impl PhoenixDevToolbar.Panel
   def handle_reset(events, socket) do
     socket
-    |> assign(upto: upto(events, 0), attached: socket.assigns.attached || attached(socket))
+    |> assign(:upto, upto(events, 0))
+    |> assign_names(configured_names())
     |> restream(events)
   end
 
@@ -57,12 +61,14 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
     {:noreply,
      socket
      |> assign(:rescan, :running)
-     |> start_async(:rescan, fn -> {Collector.refresh(Plugins.Telemetry), configured_names()} end)}
+     |> start_async(:rescan, fn ->
+       {Collector.refresh_detached(Plugins.Telemetry, @rescan_timeout), configured_names()}
+     end)}
   end
 
   @impl Phoenix.LiveComponent
   def handle_async(:rescan, {:ok, {:ok, names}}, socket),
-    do: {:noreply, assign(socket, rescan: :done, attached: names)}
+    do: {:noreply, socket |> assign(:rescan, :done) |> assign_names(names)}
 
   def handle_async(:rescan, {:ok, {{:error, reason}, _names}}, socket),
     do: {:noreply, assign(socket, :rescan, {:error, rescan_error(reason)})}
@@ -72,6 +78,7 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
 
   defp rescan_error(:not_attached), do: "the Telemetry plugin is not attached"
   defp rescan_error(:init_failed), do: "the plugin's options failed, see the server log"
+  defp rescan_error(:timeout), do: "it is still running, try again in a moment"
 
   @impl Phoenix.LiveComponent
   def render(assigns) do
@@ -97,13 +104,8 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
             phx-debounce="200"
           />
         </form>
-        <span
-          :if={@attached}
-          id="pdt-telemetry-attached"
-          class="pdt-hint"
-          title={names_title(@attached)}
-        >
-          {length(@attached)} names attached
+        <span id="pdt-telemetry-attached" class="pdt-hint" title={@attached_title}>
+          {@attached_count} names attached
         </span>
         <button
           id="pdt-telemetry-rescan"
@@ -197,13 +199,6 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
   defp matches?(_event, ""), do: true
   defp matches?(event, filter), do: String.contains?(dotted(event.data.name), filter)
 
-  defp attached(socket) do
-    case socket.assigns[:config] do
-      %{events: events} -> events
-      _other -> nil
-    end
-  end
-
   defp configured_names do
     case List.keyfind(Collector.plugins(), Plugins.Telemetry, 0) do
       {_plugin, %{events: events}} -> events
@@ -211,7 +206,14 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
     end
   end
 
-  defp names_title(names), do: names |> Enum.take(50) |> Enum.map_join("\n", &dotted/1)
+  # A count and the first names only: up to max_events names (twice that
+  # with spans) would otherwise sit in the assigns.
+  defp assign_names(socket, names) do
+    assign(socket,
+      attached_count: length(names),
+      attached_title: names |> Enum.take(@title_names) |> Enum.map_join("\n", &dotted/1)
+    )
+  end
 
   defp dotted(name), do: Enum.map_join(name, ".", &Atom.to_string/1)
 

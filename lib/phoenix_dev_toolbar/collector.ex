@@ -41,6 +41,7 @@ defmodule PhoenixDevToolbar.Collector do
   @plugins_key {Collector, :plugins}
   @configs_key {Collector, :configs}
   @attached_key {Collector, :attached}
+  @routes_key {Collector, :routes}
   @host_roots_key {Collector, :host_roots}
   @stack_args_key {Collector, :stack_args}
 
@@ -124,8 +125,10 @@ defmodule PhoenixDevToolbar.Collector do
   whose `init/1` or `telemetry_events/1` fails is logged and left out.
   """
   @spec attach([Config.entry() | module()]) :: :ok
-  def attach(plugins) do
-    detach()
+  def attach(plugins), do: locked(fn -> do_attach(plugins) end)
+
+  defp do_attach(plugins) do
+    do_detach()
     :persistent_term.put(@host_roots_key, resolve_host_roots())
 
     :persistent_term.put(
@@ -135,25 +138,60 @@ defmodule PhoenixDevToolbar.Collector do
 
     attached = Enum.flat_map(plugins, &attachable/1)
     store_attached(attached)
-
-    # The handler config holds module names only: `:telemetry` copies it into
-    # every emitting process, tracked or not. Configs are read from
-    # persistent_term (no copy) once a process is known to be tracked.
-    Enum.each(handlers(attached), fn {event, event_plugins} ->
-      :ok = :telemetry.attach({Collector, event}, event, &Collector.handle_event/4, event_plugins)
-    end)
+    routes = handlers(attached)
+    :persistent_term.put(@routes_key, routes)
+    Enum.each(Map.keys(routes), &attach_event/1)
+    # Names resolved again on the next page request (ADR 18).
+    Plugins.Telemetry.reset_after_boot()
   end
+
+  # The handler config is nil: `:telemetry` copies it into every emitting
+  # process, tracked or not. Which plugins an event goes to is read from
+  # persistent_term (no copy) once a process is known to be tracked, so a
+  # refresh changes it without detaching a handler.
+  defp attach_event(event) do
+    case :telemetry.attach({Collector, event}, event, &Collector.handle_event/4, nil) do
+      :ok -> :ok
+      {:error, :already_exists} -> :ok
+    end
+  end
+
+  # attach/1, refresh/1 and detach/0 run one at a time.
+  defp locked(fun), do: :global.trans({{Collector, :attach}, self()}, fun, [node()])
 
   @doc """
   Runs `plugin`'s `init/1` and `telemetry_events/1` again with the options it
-  was attached with, and re-attaches only the handlers whose plugin lists
-  changed: the others keep running. For a plugin whose names depend on the
-  running system (the Telemetry plugin, ADR 18). A quarantined plugin stays
-  quarantined. Serialized: concurrent calls run one after the other.
+  was attached with, then attaches the events it gained and detaches the ones
+  no plugin wants anymore: the other handlers are never touched. For a plugin
+  whose names depend on the running system (the Telemetry plugin, ADR 18). A
+  quarantined plugin stays quarantined. Serialized with `attach/1` and
+  `detach/0`.
   """
   @spec refresh(module()) :: :ok | {:error, :not_attached | :init_failed}
-  def refresh(plugin) do
-    :global.trans({{Collector, :refresh}, self()}, fn -> do_refresh(plugin) end, [node()])
+  def refresh(plugin), do: locked(fn -> do_refresh(plugin) end)
+
+  @doc """
+  `refresh/1` in a process of its own, waited for at most `timeout` ms: a
+  caller that dies (a panel closed mid-rescan) never stops it half way.
+  """
+  @spec refresh_detached(module(), timeout()) ::
+          :ok | {:error, :not_attached | :init_failed | :timeout}
+  def refresh_detached(plugin, timeout) do
+    parent = self()
+    {pid, ref} = spawn_monitor(fn -> send(parent, {:pdt_refreshed, self(), refresh(plugin)}) end)
+
+    receive do
+      {:pdt_refreshed, ^pid, result} ->
+        Process.demonitor(ref, [:flush])
+        result
+
+      {:DOWN, ^ref, :process, ^pid, _reason} ->
+        {:error, :init_failed}
+    after
+      timeout ->
+        Process.demonitor(ref, [:flush])
+        {:error, :timeout}
+    end
   end
 
   defp do_refresh(plugin) do
@@ -164,30 +202,28 @@ defmodule PhoenixDevToolbar.Collector do
          {:ok, id, config, events} <- start(plugin, opts) do
       attached = List.keyreplace(attached, plugin, 0, {plugin, id, config, events, opts})
       store_attached(attached)
-      reattach(handlers(attached))
+      reroute(handlers(attached))
     else
       :not_attached ->
         {:error, :not_attached}
 
-      :skip ->
-        Logger.warning("[phoenix_dev_toolbar] #{inspect(plugin)} keeps its previous events")
+      {:skip, why} ->
+        Logger.warning(
+          "[phoenix_dev_toolbar] plugin #{inspect(plugin)} keeps its previous events, " <>
+            "refreshing failed: #{why}"
+        )
+
         {:error, :init_failed}
     end
   end
 
-  defp reattach(wanted) do
-    current =
-      for %{id: {Collector, event}, config: event_plugins} <- :telemetry.list_handlers([]),
-          into: %{},
-          do: {event, event_plugins}
+  defp reroute(routes) do
+    old = :persistent_term.get(@routes_key, %{})
+    :persistent_term.put(@routes_key, routes)
+    Enum.each(Map.keys(routes) -- Map.keys(old), &attach_event/1)
 
-    for {event, _event_plugins} <- current, not Map.has_key?(wanted, event) do
+    for event <- Map.keys(old) -- Map.keys(routes) do
       _ = :telemetry.detach({Collector, event})
-    end
-
-    for {event, event_plugins} <- wanted, Map.get(current, event) != event_plugins do
-      _ = :telemetry.detach({Collector, event})
-      :ok = :telemetry.attach({Collector, event}, event, &Collector.handle_event/4, event_plugins)
     end
 
     :ok
@@ -238,8 +274,12 @@ defmodule PhoenixDevToolbar.Collector do
     release(plugin)
 
     case start(plugin, opts) do
-      {:ok, id, config, events} -> [{plugin, id, config, events, opts}]
-      :skip -> []
+      {:ok, id, config, events} ->
+        [{plugin, id, config, events, opts}]
+
+      {:skip, why} ->
+        Logger.error("[phoenix_dev_toolbar] plugin #{inspect(plugin)} is disabled: #{why}")
+        []
     end
   end
 
@@ -284,24 +324,25 @@ defmodule PhoenixDevToolbar.Collector do
     end
   end
 
-  defp skip(plugin, why) do
-    Logger.error("[phoenix_dev_toolbar] plugin #{inspect(plugin)} is disabled: #{why}")
-    :skip
-  end
+  defp skip(_plugin, why), do: {:skip, why}
 
-  @doc "Detaches every toolbar handler."
+  @doc "Detaches every toolbar handler; a later `refresh/1` finds nothing attached."
   @spec detach() :: :ok
-  def detach do
+  def detach, do: locked(&do_detach/0)
+
+  defp do_detach do
     for %{id: {Collector, _event} = id} <- :telemetry.list_handlers([]) do
       _ = :telemetry.detach(id)
     end
 
+    _ = :persistent_term.erase(@attached_key)
+    _ = :persistent_term.erase(@routes_key)
     :ok
   end
 
   @doc false
-  @spec handle_event(:telemetry.event_name(), map(), map(), [module()]) :: :ok
-  def handle_event(event, measurements, metadata, plugins) do
+  @spec handle_event(:telemetry.event_name(), map(), map(), nil) :: :ok
+  def handle_event(event, measurements, metadata, _config) do
     maybe_track(event, metadata)
 
     case Attribution.current() do
@@ -311,12 +352,12 @@ defmodule PhoenixDevToolbar.Collector do
       {sid, :self, span} ->
         edge = Map.get(@span_edges, event)
         context = %Context{sid: sid, source: :self, span: span_before(edge, span)}
-        collect(plugins, event, {measurements, metadata}, context)
+        collect(event, {measurements, metadata}, context)
         span_after(edge)
 
       {sid, :caller, span} ->
         context = %Context{sid: sid, source: :caller, span: span}
-        collect(plugins, event, {measurements, metadata}, context)
+        collect(event, {measurements, metadata}, context)
     end
   catch
     # Every class: `:telemetry` detaches a handler on throws and exits too.
@@ -357,7 +398,8 @@ defmodule PhoenixDevToolbar.Collector do
 
   defp maybe_track(_event, _metadata), do: :ok
 
-  defp collect(plugins, event, payload, %Context{} = context) do
+  defp collect(event, payload, %Context{} = context) do
+    plugins = Map.get(:persistent_term.get(@routes_key, %{}), event, [])
     configs = :persistent_term.get(@configs_key, %{})
 
     for plugin <- plugins,
