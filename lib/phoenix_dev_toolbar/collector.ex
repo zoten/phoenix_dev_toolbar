@@ -15,6 +15,7 @@ defmodule PhoenixDevToolbar.Collector do
   alias PhoenixDevToolbar.Context
   alias PhoenixDevToolbar.Event
   alias PhoenixDevToolbar.Notify
+  alias PhoenixDevToolbar.Plugins
   alias PhoenixDevToolbar.Store
   alias PhoenixDevToolbar.Tracker
   alias PhoenixDevToolbar.Truncate
@@ -146,6 +147,7 @@ defmodule PhoenixDevToolbar.Collector do
     attached
     |> Enum.flat_map(fn {plugin, _id, _config, events} -> Enum.map(events, &{&1, plugin}) end)
     |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Map.new(fn {event, event_plugins} -> {event, yield_shared(event_plugins)} end)
     # Session tracking needs the mount event, and spans the callback
     # boundaries, even when no plugin asks for them.
     |> then(fn by_event ->
@@ -155,6 +157,14 @@ defmodule PhoenixDevToolbar.Collector do
       :ok = :telemetry.attach({Collector, event}, event, &Collector.handle_event/4, event_plugins)
     end)
   end
+
+  # The Telemetry plugin (ADR 18) records any name it resolves: an event
+  # another plugin also collects stays in that plugin's tab only, whatever
+  # the configuration order.
+  defp yield_shared([_, _ | _] = event_plugins),
+    do: List.delete(event_plugins, Plugins.Telemetry)
+
+  defp yield_shared(event_plugins), do: event_plugins
 
   @doc "The attached plugins with their config, in configuration order."
   @spec plugins() :: [{module(), term()}]

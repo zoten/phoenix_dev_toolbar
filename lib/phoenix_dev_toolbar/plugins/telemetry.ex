@@ -1,0 +1,236 @@
+defmodule PhoenixDevToolbar.Plugins.Telemetry do
+  @moduledoc """
+  Records any `:telemetry` event or span a page triggers ([ADR 18](https://github.com/zoten/phoenix_dev_toolbar/blob/main/adr/18-telemetry-plugin.md)):
+  the host's own spans, HTTP clients, mailers, job inserts. Opt-in, not part
+  of `:defaults`:
+
+      config :phoenix_dev_toolbar,
+        plugins: [
+          :defaults,
+          {PhoenixDevToolbar.Plugins.Telemetry,
+           prefixes: [[:my_app], [:finch]], metrics: MyAppWeb.Telemetry}
+        ]
+
+  An event is recorded when it fires in a page's process, or in a process it
+  started with `Task` (`$callers`). Work handed to another process (a call into
+  a GenServer, a job running later) is not attributed to the page.
+
+  `:telemetry` has no wildcard attach: `prefixes:` match the names the toolbar
+  can find at boot, from the `metrics:` module and from the handlers already
+  attached. List names a prefix does not find in `events:`.
+
+  ## Options
+
+    * `:events`: exact event names, e.g. `[[:my_app, :checkout, :stop]]`
+    * `:prefixes`: name prefixes matched against the names found, e.g. `[[:my_app]]`
+    * `:metrics`: a module with `metrics/0` (a `Telemetry.Metrics` list): its event names are candidates
+    * `:attached`: also take the names other handlers are attached to (default `true`)
+    * `:exclude`: names or prefixes never attached
+    * `:metadata`: per prefix allowlist of metadata keys, e.g. `[{[:my_app], [:user_id, :plan]}]`;
+      without one, up to 12 keys are kept, minus heavy ones such as `:conn` and `:socket`
+    * `:max_events`: the most names attached (default 200)
+
+  A span (`:start`, `:stop`, `:exception`) is attached on its `:stop` and
+  `:exception` only, and recorded once with its duration. Events the other
+  plugins already collect (queries, LiveView callbacks, requests) stay in
+  their own tabs. Every value is truncated and redacted (see
+  `PhoenixDevToolbar.Truncate`).
+  """
+
+  use PhoenixDevToolbar.Plugin, id: :telemetry, name: "Telemetry"
+
+  alias PhoenixDevToolbar.Context
+  alias PhoenixDevToolbar.Event
+  alias PhoenixDevToolbar.TelemetryNames
+  alias PhoenixDevToolbar.Truncate
+
+  require Logger
+
+  @options [:events, :prefixes, :metrics, :attached, :exclude, :metadata, :max_events]
+  @metadata_keys 12
+  @measurement_keys 8
+  @value_bytes 256
+  # Heavy or already shown elsewhere: never copied out of the host's process.
+  @drop_keys [:conn, :socket, :telemetry_span_context, :repo, :query, :params, :stacktrace]
+  @error_keys [:kind, :reason, :stacktrace]
+
+  @impl PhoenixDevToolbar.Plugin
+  def init(opts) do
+    with :ok <- known(opts),
+         :ok <- names(opts, :events, &event_name?/1),
+         :ok <- names(opts, :prefixes, &atoms?/1),
+         :ok <- names(opts, :exclude, &atoms?/1),
+         :ok <- metrics(opts[:metrics]),
+         :ok <- boolean(opts, :attached),
+         :ok <- allowlist(opts[:metadata]),
+         :ok <- max_events(opts[:max_events]) do
+      {names, dropped} = TelemetryNames.resolve(opts, sources(opts))
+      warn_dropped(dropped)
+      {:ok, %{events: names, metadata: opts[:metadata] || []}}
+    end
+  end
+
+  @impl PhoenixDevToolbar.Plugin
+  def telemetry_events(%{events: events}), do: events
+
+  @impl PhoenixDevToolbar.Plugin
+  def collect(event, {measurements, metadata}, %Context{config: config}) do
+    kind = kind(event)
+
+    data = %{
+      name: event,
+      pid: inspect(self()),
+      measurements: measurements(measurements),
+      metadata: metadata(event, kind, metadata, config.metadata)
+    }
+
+    {:record,
+     Event.new(:telemetry, kind, put_error(data, kind, metadata),
+       duration: duration(kind, measurements)
+     )}
+  end
+
+  defp kind(event) do
+    case List.last(event) do
+      :stop -> :span
+      :exception -> :exception
+      _other -> :point
+    end
+  end
+
+  defp duration(kind, %{duration: duration})
+       when kind in [:span, :exception] and is_integer(duration),
+       do: duration
+
+  defp duration(_kind, _measurements), do: nil
+
+  defp measurements(measurements) when is_map(measurements) do
+    measurements
+    |> Enum.filter(fn {key, value} -> is_atom(key) and is_number(value) end)
+    |> Enum.take(@measurement_keys)
+    |> Map.new()
+  end
+
+  defp measurements(_other), do: %{}
+
+  defp metadata(event, kind, metadata, allowlists) when is_map(metadata) do
+    metadata
+    |> select(event, kind, allowlists)
+    |> Enum.take(@metadata_keys)
+    |> Map.new()
+    |> Truncate.redact()
+    |> Map.new(fn {key, value} -> {key(key), Truncate.preview(value, @value_bytes)} end)
+  end
+
+  defp metadata(_event, _kind, _metadata, _allowlists), do: %{}
+
+  defp select(metadata, event, kind, allowlists) do
+    case Enum.find(allowlists, fn {prefix, _keys} -> List.starts_with?(event, prefix) end) do
+      {_prefix, keys} -> Map.take(metadata, keys)
+      nil -> Map.drop(metadata, drop_keys(kind))
+    end
+  end
+
+  # On an exception, kind and reason become the banner instead.
+  defp drop_keys(:exception), do: @error_keys ++ @drop_keys
+  defp drop_keys(_kind), do: @drop_keys
+
+  defp key(key) when is_atom(key), do: key
+  defp key(key), do: key |> Truncate.inspect_value() |> Truncate.string(64)
+
+  defp put_error(data, :exception, %{kind: kind, reason: reason})
+       when kind in [:error, :exit, :throw],
+       do: Map.put(data, :error, Truncate.banner(kind, reason))
+
+  defp put_error(data, _kind, _metadata), do: data
+
+  # Attach time only: the metrics module is host code, called once.
+  defp sources(opts) do
+    metric_names(opts[:metrics]) ++ attached_names(Keyword.get(opts, :attached, true))
+  end
+
+  defp metric_names(nil), do: []
+
+  defp metric_names(module) do
+    case TelemetryNames.metric_names(module) do
+      {:ok, names} ->
+        names
+
+      {:error, reason} ->
+        Logger.warning("[phoenix_dev_toolbar] Telemetry plugin: #{reason}")
+        []
+    end
+  end
+
+  defp attached_names(true), do: TelemetryNames.attached_names()
+  defp attached_names(false), do: []
+
+  defp warn_dropped(0), do: :ok
+
+  defp warn_dropped(dropped) do
+    Logger.warning(
+      "[phoenix_dev_toolbar] Telemetry plugin: #{dropped} event name(s) over max_events not attached"
+    )
+  end
+
+  # Validation: init/1 errors are logged by the collector and the plugin is
+  # left out; the host always boots.
+
+  defp known(opts) when is_list(opts) do
+    case Keyword.keys(opts) -- @options do
+      [] -> :ok
+      unknown -> {:error, "unknown options #{inspect(unknown)}, expected #{inspect(@options)}"}
+    end
+  end
+
+  defp names(opts, key, valid?) do
+    value = Keyword.get(opts, key, [])
+
+    case is_list(value) and Enum.all?(value, valid?) do
+      true ->
+        :ok
+
+      false ->
+        {:error,
+         "#{key} must be a list of event names (lists of atoms), got: #{inspect(value, limit: 5)}"}
+    end
+  end
+
+  defp metrics(module) when is_atom(module), do: :ok
+  defp metrics(other), do: {:error, "metrics must be a module, got: #{inspect(other, limit: 5)}"}
+
+  defp boolean(opts, key) do
+    case Keyword.get(opts, key, true) do
+      value when is_boolean(value) -> :ok
+      other -> {:error, "#{key} must be a boolean, got: #{inspect(other, limit: 5)}"}
+    end
+  end
+
+  defp allowlist(nil), do: :ok
+
+  defp allowlist(entries) when is_list(entries) do
+    case Enum.all?(entries, &allowlist_entry?/1) do
+      true -> :ok
+      false -> allowlist(:invalid)
+    end
+  end
+
+  defp allowlist(other),
+    do:
+      {:error,
+       "metadata must be a list of {prefix, [key]} with atom keys, got: #{inspect(other, limit: 5)}"}
+
+  defp allowlist_entry?({prefix, keys}), do: atoms?(prefix) and atoms?(keys)
+  defp allowlist_entry?(_other), do: false
+
+  defp max_events(nil), do: :ok
+  defp max_events(max) when is_integer(max) and max > 0, do: :ok
+
+  defp max_events(other),
+    do: {:error, "max_events must be a positive integer, got: #{inspect(other, limit: 5)}"}
+
+  defp event_name?(name), do: name != [] and atoms?(name)
+
+  defp atoms?(list) when is_list(list), do: Enum.all?(list, &is_atom/1)
+  defp atoms?(_other), do: false
+end

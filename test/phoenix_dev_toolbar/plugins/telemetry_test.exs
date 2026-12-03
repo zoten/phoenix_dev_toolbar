@@ -1,0 +1,194 @@
+defmodule PhoenixDevToolbar.Plugins.TelemetryTest do
+  # Telemetry handlers and the Store are node global.
+  use ExUnit.Case, async: false
+
+  import ExUnit.CaptureLog
+  import PhoenixDevToolbar.PageHelpers, only: [attach_plugins: 0]
+  import PhoenixDevToolbar.ProcessHelpers
+
+  alias PhoenixDevToolbar.Collector
+  alias PhoenixDevToolbar.Event
+  alias PhoenixDevToolbar.Plugins.Telemetry
+  alias PhoenixDevToolbar.Session
+  alias PhoenixDevToolbar.Store
+  alias PhoenixDevToolbar.TestPlugins.Echo
+
+  defmodule Metrics do
+    def metrics, do: [%{event_name: [:pdt_tel, :from_metrics, :stop]}]
+  end
+
+  setup do
+    Store.reset()
+
+    on_exit(fn ->
+      attach_plugins()
+      Store.reset()
+    end)
+
+    %Session{sid: sid} = Store.new_session(Session.new(:request))
+    %{sid: sid}
+  end
+
+  defp attach(opts), do: Collector.attach([{Telemetry, opts}])
+
+  defp telemetry_events(sid), do: for(%Event{plugin: :telemetry} = e <- Store.events(sid), do: e)
+
+  describe "collect/3" do
+    test "a span is one event with its duration, its start is never recorded", %{sid: sid} do
+      attach(prefixes: [[:pdt_tel]], events: [[:pdt_tel, :work, :start]])
+
+      {pid, _result} =
+        tracked(sid, fn ->
+          :telemetry.span([:pdt_tel, :work], %{}, fn -> {:ok, %{order: 42}} end)
+        end)
+
+      assert [%Event{kind: :span, duration: duration, data: data}] = telemetry_events(sid)
+      assert is_integer(duration)
+      assert data.name == [:pdt_tel, :work, :stop]
+      assert data.metadata.order == "42"
+      assert data.pid == inspect(pid)
+    end
+
+    test "a span that raises is an exception event with its banner", %{sid: sid} do
+      attach(events: [[:pdt_tel, :work, :stop]])
+
+      tracked(sid, fn ->
+        try do
+          :telemetry.span([:pdt_tel, :work], %{}, fn -> raise ArgumentError, "nope" end)
+        rescue
+          ArgumentError -> :ok
+        end
+      end)
+
+      assert [%Event{kind: :exception, data: data}] = telemetry_events(sid)
+      assert data.error =~ "nope"
+      refute Map.has_key?(data.metadata, :stacktrace)
+    end
+
+    test "a plain event is a point with numeric measurements only", %{sid: sid} do
+      attach(events: [[:pdt_tel, :cart, :add]])
+
+      tracked(sid, fn ->
+        :telemetry.execute([:pdt_tel, :cart, :add], %{count: 2, label: "x"}, %{sku: "A1"})
+      end)
+
+      assert [%Event{kind: :point, duration: nil, data: data}] = telemetry_events(sid)
+      assert data.measurements == %{count: 2}
+      assert data.metadata == %{sku: ~s("A1")}
+    end
+
+    test "a $callers child is attributed to its page", %{sid: sid} do
+      attach(events: [[:pdt_tel, :cart, :add]])
+
+      tracked(sid, fn ->
+        Task.async(fn -> :telemetry.execute([:pdt_tel, :cart, :add], %{}, %{}) end)
+        |> Task.await()
+      end)
+
+      assert [%Event{kind: :point}] = telemetry_events(sid)
+    end
+
+    test "an untracked process records nothing", %{sid: sid} do
+      attach(events: [[:pdt_tel, :cart, :add]])
+
+      in_process(fn -> :telemetry.execute([:pdt_tel, :cart, :add], %{}, %{}) end)
+
+      assert telemetry_events(sid) == []
+    end
+
+    test "metadata values are bounded and redacted, heavy keys dropped", %{sid: sid} do
+      attach(events: [[:pdt_tel, :big]])
+
+      metadata = %{
+        big: String.duplicate("x", 100_000),
+        password: "hunter2",
+        conn: %{huge: true}
+      }
+
+      tracked(sid, fn -> :telemetry.execute([:pdt_tel, :big], %{}, metadata) end)
+
+      assert [%Event{data: %{metadata: stored}}] = telemetry_events(sid)
+      refute Map.has_key?(stored, :conn)
+      assert byte_size(stored.big) < 1_000
+      assert stored.password == ~s("[REDACTED]")
+    end
+
+    test "metadata keeps at most 12 keys", %{sid: sid} do
+      attach(events: [[:pdt_tel, :wide]])
+      metadata = Map.new(1..40, &{&1, &1})
+
+      tracked(sid, fn -> :telemetry.execute([:pdt_tel, :wide], %{}, metadata) end)
+
+      assert [%Event{data: %{metadata: stored}}] = telemetry_events(sid)
+      assert map_size(stored) == 12
+    end
+
+    test "a metadata allowlist keeps only its keys", %{sid: sid} do
+      attach(events: [[:pdt_tel, :cart, :add]], metadata: [{[:pdt_tel], [:sku]}])
+
+      tracked(sid, fn ->
+        :telemetry.execute([:pdt_tel, :cart, :add], %{}, %{sku: "A1", user: "u"})
+      end)
+
+      assert [%Event{data: %{metadata: %{sku: ~s("A1")} = stored}}] = telemetry_events(sid)
+      assert map_size(stored) == 1
+    end
+  end
+
+  describe "attach" do
+    test "a name another plugin collects is left to it, in any order", %{sid: sid} do
+      for plugins <- [
+            [Echo, {Telemetry, events: [[:pdt_test, :echo]]}],
+            [{Telemetry, events: [[:pdt_test, :echo]]}, Echo]
+          ] do
+        Store.reset()
+        %Session{sid: sid} = Store.new_session(Session.new(:request))
+        Collector.attach(plugins)
+
+        tracked(sid, fn -> :telemetry.execute([:pdt_test, :echo], %{}, %{value: 1}) end)
+
+        assert [%Event{plugin: :echo}] = Store.events(sid)
+      end
+
+      _ = sid
+    end
+
+    test "names come from a metrics module" do
+      attach(prefixes: [[:pdt_tel]], metrics: Metrics)
+
+      assert [_handler] = :telemetry.list_handlers([:pdt_tel, :from_metrics, :stop])
+      assert [_handler] = :telemetry.list_handlers([:pdt_tel, :from_metrics, :exception])
+    end
+
+    test "names past max_events are dropped with a warning" do
+      log = capture_log(fn -> attach(events: [[:pdt_tel, :a], [:pdt_tel, :b]], max_events: 1) end)
+
+      assert log =~ "1 event name"
+      assert [_handler] = :telemetry.list_handlers([:pdt_tel, :a])
+      assert [] = :telemetry.list_handlers([:pdt_tel, :b])
+    end
+  end
+
+  describe "init/1" do
+    test "rejects malformed options with a message" do
+      for opts <- [
+            [events: [:not_a_name]],
+            [prefixes: ["pdt"]],
+            [exclude: :all],
+            [metrics: "Mod"],
+            [attached: :yes],
+            [metadata: [{[:pdt], ["key"]}]],
+            [max_events: 0],
+            [unknown: 1]
+          ] do
+        assert {:error, message} = Telemetry.init(opts), inspect(opts)
+        assert message =~ "must be" or message =~ "unknown options"
+      end
+    end
+
+    test "a metrics module that fails is a warning, not an error" do
+      log = capture_log(fn -> assert {:ok, _config} = Telemetry.init(metrics: String) end)
+      assert log =~ "metrics/0"
+    end
+  end
+end

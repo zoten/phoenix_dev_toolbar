@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Opt-in Telemetry plugin: any event or span a page triggers, by name, prefix or metrics module (ADR 18)
+
 ## [0.0.7] - 2026-11-15
 
 - Actor `label:` config and `?pdt_label=` tag on sessions, `list_pages` filter (ADR 02, 13, 15)
