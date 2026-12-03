@@ -50,7 +50,9 @@ Application.put_env(:phoenix_dev_toolbar, :plugins, [
   {PdtExamples.Oban, queues: :all},
   Demo.FlakyPlugin,
   PhoenixDevToolbar.Plugins.Cluster,
-  {PhoenixDevToolbar.Plugins.Eval, allow: :eval}
+  {PhoenixDevToolbar.Plugins.Eval, allow: :eval},
+  # Opt-in (ADR 18): the Events page's checkout span and the quote its task emits.
+  {PhoenixDevToolbar.Plugins.Telemetry, events: [[:demo, :checkout, :stop], [:demo, :pricing, :quote]]}
 ])
 
 defmodule Demo.Repo do
@@ -334,6 +336,27 @@ defmodule Demo.CounterLive do
     {:noreply, socket}
   end
 
+  # A host span around a task that emits its own event (Telemetry tab, ADR 18).
+  def handle_event("checkout", %{"fail" => fail}, socket) do
+    _ =
+      try do
+        :telemetry.span([:demo, :checkout], %{cart_id: 7, plan: "pro"}, fn ->
+          Task.async(fn ->
+            :telemetry.execute([:demo, :pricing, :quote], %{amount: 42}, %{currency: "EUR"})
+          end)
+          |> Task.await()
+
+          Process.sleep(15)
+          if fail == "true", do: raise(ArgumentError, "card declined")
+          {:ok, %{cart_id: 7, plan: "pro", items: 3}}
+        end)
+      rescue
+        ArgumentError -> :declined
+      end
+
+    {:noreply, socket}
+  end
+
   defp record(socket, label) do
     Repo.insert!(%Click{label: label})
     assign(socket, clicks: Repo.aggregate(Click, :count))
@@ -346,6 +369,8 @@ defmodule Demo.CounterLive do
     <button id="click" phx-click="click">Click</button>
     <button id="slow" phx-click="slow">Slow handler (400 ms)</button>
     <button id="fail" phx-click="fail">Failing query</button>
+    <button id="checkout" phx-click="checkout" phx-value-fail="false">Checkout span</button>
+    <button id="checkout-fail" phx-click="checkout" phx-value-fail="true">Failing checkout</button>
     <p>{@clicks} clicks so far.</p>
     """
   end

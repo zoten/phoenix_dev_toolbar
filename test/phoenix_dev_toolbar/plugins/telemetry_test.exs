@@ -284,7 +284,9 @@ defmodule PhoenixDevToolbar.Plugins.TelemetryTest do
       assert [^kept] = :telemetry.list_handlers([:pdt_tel, :kept])
       assert [{Echo, _config}, {Telemetry, %{events: events}}] = Collector.plugins()
       assert [:pdt_tel, :late] in events
-      assert [%{id: {Collector, [:pdt_test, :echo]}}] = :telemetry.list_handlers([:pdt_test, :echo])
+
+      assert [%{id: {Collector, [:pdt_test, :echo]}}] =
+               :telemetry.list_handlers([:pdt_test, :echo])
     end
 
     test "a plugin that is not attached is an error" do

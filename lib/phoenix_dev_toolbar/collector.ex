@@ -166,7 +166,9 @@ defmodule PhoenixDevToolbar.Collector do
       store_attached(attached)
       reattach(handlers(attached))
     else
-      :not_attached -> {:error, :not_attached}
+      :not_attached ->
+        {:error, :not_attached}
+
       :skip ->
         Logger.warning("[phoenix_dev_toolbar] #{inspect(plugin)} keeps its previous events")
         {:error, :init_failed}

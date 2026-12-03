@@ -16,10 +16,11 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
   a GenServer, a job running later) is not attributed to the page.
 
   `:telemetry` has no wildcard attach: `prefixes:` match the names the toolbar
-  can find when it starts, from the `metrics:` module and from the handlers
-  already attached. The toolbar starts before the host application, so
-  handlers the host attaches in its own `start/2` are not seen yet: list
-  those names in `events:`.
+  can find, from the `metrics:` module and from the handlers already attached.
+  Names are resolved when the toolbar starts, again on the first page request
+  (the host application has started by then) and on the tab's Rescan button.
+  A name no handler or metric mentions is only attached when listed in
+  `events:`.
 
   ## Options
 
@@ -45,6 +46,7 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
   alias PhoenixDevToolbar.Collector
   alias PhoenixDevToolbar.Context
   alias PhoenixDevToolbar.Event
+  alias PhoenixDevToolbar.Panels
   alias PhoenixDevToolbar.Plugins.Telemetry
   alias PhoenixDevToolbar.TelemetryNames
   alias PhoenixDevToolbar.Truncate
@@ -80,6 +82,30 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
 
   @impl PhoenixDevToolbar.Plugin
   def telemetry_events(%{events: events}), do: events
+
+  @impl PhoenixDevToolbar.Plugin
+  def panel, do: Panels.Telemetry
+
+  @impl PhoenixDevToolbar.Plugin
+  def summary_init(_config), do: %{events: 0, exceptions: 0}
+
+  @impl PhoenixDevToolbar.Plugin
+  def summary_add(summary, %Event{kind: :exception}),
+    do: %{summary | events: summary.events + 1, exceptions: summary.exceptions + 1}
+
+  def summary_add(summary, %Event{}), do: %{summary | events: summary.events + 1}
+
+  @impl PhoenixDevToolbar.Plugin
+  def badges(%{events: 0}), do: []
+
+  def badges(%{events: events, exceptions: 0}),
+    do: [%{id: "telemetry", text: "#{events} telemetry", level: :info}]
+
+  def badges(%{events: events, exceptions: exceptions}),
+    do: [
+      %{id: "telemetry", text: "#{events} telemetry", level: :info},
+      %{id: "telemetry-errors", text: "#{exceptions} span errors", level: :error}
+    ]
 
   @doc false
   # Once per boot, from the plug on the first tracked request: the host has

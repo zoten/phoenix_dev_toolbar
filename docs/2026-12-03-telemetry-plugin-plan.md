@@ -91,16 +91,24 @@ Combined reviewer for T2 (runs in host processes) and T5 (tracing).
   an ecto query name in `events:` is not recorded twice. Read through the
   public `Store` API, unique handler ids, detach in `on_exit/1`.
 
-### T3: panel tab (`lib/phoenix_dev_toolbar/panels/telemetry.ex`)
+### T3: refresh and panel tab
 
-- One tab "Telemetry": events grouped by LiveView callback span (reuse the
-  grouping the LiveView panel uses for callbacks), nested by time per pid,
-  each row: name, duration, a bar relative to the callback, metadata on
-  expand. Filter box by name prefix. Streams only, ids from `seq`.
-- Badges: count of spans and exceptions (`:error` level when exceptions > 0).
-- Empty state explains the opt-in and shows the config line.
-- `data-pdt-*` row attributes (ADR 14). LiveView test of the whole tab with
-  fixture events.
+- T3a, `Collector.refresh/1`: re-runs one plugin's `init/1` with its stored
+  options and re-attaches only the handlers whose plugin lists changed;
+  serialized with `:global.trans/3`, a quarantined plugin stays quarantined.
+  The plug calls `Plugins.Telemetry.after_boot/0` on tracked requests: once
+  per boot it spawns a bare process (no `$callers`) that refreshes.
+- T3b, `lib/phoenix_dev_toolbar/panels/telemetry.ex`: a flat stream, oldest
+  first, each row: dotted name, duration, kind, numeric measurements, the
+  error banner, metadata and stacktrace in `<details>`. A name filter
+  (substring, refetched from `PageData` up to the delivered seq), the count
+  of attached names (title lists them) and a Rescan button
+  (`start_async`, `Collector.refresh/1`).
+- Badges: `N telemetry` (info) and `N span errors` (error).
+- `data-pdt-row="telemetry"` with `data-pdt-kind`, `data-pdt-name`,
+  `data-pdt-error` (ADR 14).
+- Deferred: grouping by LiveView callback and nesting by time (a timeline
+  needs the LiveView plugin's callback events next to ours).
 
 ### T4: Report and MCP (ADR 13, 15)
 
