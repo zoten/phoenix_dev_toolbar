@@ -12,7 +12,7 @@ defmodule PhoenixDevToolbar.Tracer do
   use GenServer
 
   # OTP 26 has no :trace module: these only run when available?/0.
-  @dialyzer {:nowarn_function, do_start: 3, destroy_session: 2}
+  @dialyzer {:nowarn_function, do_start: 3, destroy_session: 2, trace_process: 3}
 
   alias PhoenixDevToolbar.Truncate
 
@@ -111,7 +111,7 @@ defmodule PhoenixDevToolbar.Tracer do
   defp do_start(state, pid, owner) do
     session = trace_mod().session_create(:phoenix_dev_toolbar, self(), [])
 
-    case trace_mod().process(session, pid, true, [:send, :receive]) do
+    case trace_process(session, pid, [:send, :receive]) do
       1 ->
         trace = %{
           pid: pid,
@@ -132,8 +132,14 @@ defmodule PhoenixDevToolbar.Tracer do
         trace_mod().session_destroy(session)
         {:reply, {:error, :dead}, state}
     end
+  end
+
+  # A pid that died since the caller looked raises badarg: the session made
+  # for it is destroyed by the caller, as when no process matched.
+  defp trace_process(session, pid, flags) do
+    trace_mod().process(session, pid, true, flags)
   rescue
-    ArgumentError -> {:reply, {:error, :dead}, state}
+    ArgumentError -> 0
   end
 
   @impl GenServer

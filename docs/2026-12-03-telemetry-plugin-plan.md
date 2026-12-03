@@ -206,6 +206,17 @@ Combined reviewer for T2 (runs in host processes) and T5 (tracing).
 - **Tests and CI**: `:otp27` tag for discovery; run `agent-tools/ci-min.sh`
   (OTP 26 row) before pushing T5 and T2.
 
+- **Discovery limits (ADR 18 Open limits, from the T5 review)**:
+  - A flood (thousands of events a second from the LiveView and what it
+    spawns) queues trace messages until the 50 000 call cap or the 30 s TTL;
+    meanwhile status and Stop time out after 1 s and the tab looks idle until
+    the cap stops the run.
+  - The owner is the panel: after a live navigation the traced LiveView
+    exits (`:exited`) and the old page's names stay listed.
+  - Pins count against `max_events:` with the explicit `events:`, before
+    prefix matches; a pin that `max_events:` or `exclude:` drops shows "not
+    attached".
+
 ## Open questions
 
 - Should spans also show inside the LiveView tab's callback rows (a count per

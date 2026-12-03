@@ -6,7 +6,10 @@ defmodule PhoenixDevToolbar.TelemetryPanelTest do
   import Phoenix.LiveViewTest
   import PhoenixDevToolbar.PageHelpers
 
+  import PhoenixDevToolbar.ProcessHelpers, only: [wait_until: 1]
+
   alias PhoenixDevToolbar.Plugins.Telemetry
+  alias PhoenixDevToolbar.TelemetryDiscovery, as: Discovery
 
   @insert_job [:oban, :engine, :insert_job, :stop]
 
@@ -93,6 +96,9 @@ defmodule PhoenixDevToolbar.TelemetryPanelTest do
     assert [_theirs, _ours] = :telemetry.list_handlers([:pdt_tel_panel, :late])
   end
 
+  defp listed?(%{names: names}, name), do: Enum.any?(names, &match?({^name, _}, &1))
+  defp listed?(nil, _name), do: false
+
   describe "discovery" do
     @describetag :trace_sessions
 
@@ -109,7 +115,7 @@ defmodule PhoenixDevToolbar.TelemetryPanelTest do
 
       render_hook(host, "echo", %{"value" => "one"})
       render_hook(host, "echo", %{"value" => "two"})
-      _ = :sys.get_state(PhoenixDevToolbar.TelemetryDiscovery)
+      wait_until(fn -> {[:pdt_test, :echo], 2} in Discovery.status(panel.pid).names end)
       panel |> element("#pdt-telemetry-discovery-stop") |> render_click()
 
       assert has_element?(
@@ -130,6 +136,23 @@ defmodule PhoenixDevToolbar.TelemetryPanelTest do
       render_hook(host, "echo", %{"value" => "three"})
       flush(panel)
       assert has_element?(panel, ~s([data-pdt-row="telemetry"][data-pdt-name="pdt_test.echo"]))
+    end
+
+    test "a pinned name that exclude: drops says it is not attached" do
+      with_configured_plugins([{Telemetry, exclude: [[:pdt_test, :echo]]}])
+      {host, sid} = visit("/demo")
+      panel = open_tab(sid, "telemetry")
+
+      panel |> element("#pdt-telemetry-discover") |> render_click()
+      render_hook(host, "echo", %{"value" => "one"})
+      wait_until(fn -> Discovery.status(panel.pid) |> listed?([:pdt_test, :echo]) end)
+      panel |> element("#pdt-telemetry-discovery-stop") |> render_click()
+
+      panel |> element(~s([data-pdt-name="pdt_test.echo"] button)) |> render_click()
+      render_async(panel)
+
+      assert has_element?(panel, ~s([data-pdt-name="pdt_test.echo"][data-pdt-held]))
+      refute has_element?(panel, ~s([data-pdt-name="pdt_test.echo"] button))
     end
   end
 end

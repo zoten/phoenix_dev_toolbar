@@ -113,6 +113,16 @@ defmodule PhoenixDevToolbar.TracerTest do
     assert Tracer.start(pid, self()) == {:error, :dead}
   end
 
+  test "a process that died before the start leaves no session behind" do
+    dead = spawn(fn -> :ok end)
+    ref = Process.monitor(dead)
+    assert_receive {:DOWN, ^ref, :process, ^dead, _reason}
+
+    sessions = :trace.session_info(:all)
+    assert {:error, _dead} = Tracer.start(dead, self())
+    assert :trace.session_info(:all) -- sessions == []
+  end
+
   test "stops by itself when its time is up" do
     pid = ponger()
     :ok = Tracer.start(pid, self())

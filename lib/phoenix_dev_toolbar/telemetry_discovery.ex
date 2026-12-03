@@ -15,9 +15,11 @@ defmodule PhoenixDevToolbar.TelemetryDiscovery do
   use GenServer
 
   # OTP 26 has no :trace module: these only run when available?/0.
-  @dialyzer {:nowarn_function, do_start: 3, destroy_session: 2}
+  @dialyzer {:nowarn_function, do_start: 3, destroy_session: 2, trace_process: 3}
 
   @name PhoenixDevToolbar.TelemetryDiscovery
+  # Read on every Telemetry tab render: OTP 26 would ask the code server each time.
+  @available {PhoenixDevToolbar.TelemetryDiscovery, :available?}
   @ttl_ms 30_000
   @max_names 500
   @max_calls 50_000
@@ -34,7 +36,17 @@ defmodule PhoenixDevToolbar.TelemetryDiscovery do
 
   @doc "Whether trace sessions exist on this OTP (27+)."
   @spec available?() :: boolean()
-  def available?, do: Code.ensure_loaded?(:trace)
+  def available? do
+    case :persistent_term.get(@available, nil) do
+      nil ->
+        available? = Code.ensure_loaded?(:trace)
+        :persistent_term.put(@available, available?)
+        available?
+
+      available? ->
+        available?
+    end
+  end
 
   @doc "How long a discovery runs at most, in milliseconds."
   @spec ttl_ms() :: pos_integer()
@@ -106,7 +118,7 @@ defmodule PhoenixDevToolbar.TelemetryDiscovery do
     session = trace_mod().session_create(:phoenix_dev_toolbar_discovery, self(), [])
     _ = trace_mod().function(session, {:telemetry, :execute, 3}, @match_spec, [:local])
 
-    case trace_mod().process(session, pid, true, [:call, :arity, :set_on_spawn]) do
+    case trace_process(session, pid, [:call, :arity, :set_on_spawn]) do
       1 ->
         run = %{
           owner: owner,
@@ -126,8 +138,14 @@ defmodule PhoenixDevToolbar.TelemetryDiscovery do
         trace_mod().session_destroy(session)
         {:reply, {:error, :dead}, state}
     end
+  end
+
+  # A pid that died since the caller looked raises badarg: the session made
+  # for it is destroyed by the caller, as when no process matched.
+  defp trace_process(session, pid, flags) do
+    trace_mod().process(session, pid, true, flags)
   rescue
-    ArgumentError -> {:reply, {:error, :dead}, state}
+    ArgumentError -> 0
   end
 
   @impl GenServer
@@ -160,7 +178,16 @@ defmodule PhoenixDevToolbar.TelemetryDiscovery do
   end
 
   # Names are the atoms the emitter already has: nothing is created here.
+  # :telemetry does not check names: a list holding anything else is
+  # counted as a call but never listed (the tab prints names as atoms).
   defp record(%{run: run} = state, name) do
+    case Enum.all?(name, &is_atom/1) do
+      true -> count(state, name)
+      false -> limit(state, run.names, run.calls + 1)
+    end
+  end
+
+  defp count(%{run: run} = state, name) do
     names =
       case run.names do
         %{^name => count} -> %{run.names | name => count + 1}
@@ -168,11 +195,15 @@ defmodule PhoenixDevToolbar.TelemetryDiscovery do
         names -> names
       end
 
-    run = %{run | names: names, calls: run.calls + 1}
+    limit(state, names, run.calls + 1)
+  end
 
-    case run.calls >= @max_calls or map_size(names) >= @max_names do
-      true -> finish(%{state | run: run}, :limit)
-      false -> %{state | run: run}
+  defp limit(%{run: run} = state, names, calls) do
+    state = %{state | run: %{run | names: names, calls: calls}}
+
+    case calls >= @max_calls or map_size(names) >= @max_names do
+      true -> finish(state, :limit)
+      false -> state
     end
   end
 
