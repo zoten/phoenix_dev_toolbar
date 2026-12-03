@@ -118,9 +118,9 @@ defmodule PhoenixDevToolbar.TracerTest do
     ref = Process.monitor(dead)
     assert_receive {:DOWN, ^ref, :process, ^dead, _reason}
 
-    sessions = :trace.session_info(:all)
+    sessions = trace_mod().session_info(:all)
     assert {:error, _dead} = Tracer.start(dead, self())
-    assert :trace.session_info(:all) -- sessions == []
+    assert trace_mod().session_info(:all) -- sessions == []
   end
 
   test "stops by itself when its time is up" do

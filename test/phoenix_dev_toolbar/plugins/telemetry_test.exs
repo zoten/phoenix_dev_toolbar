@@ -50,12 +50,16 @@ defmodule PhoenixDevToolbar.Plugins.TelemetryTest do
       assert data.pid == inspect(pid)
     end
 
+    defp nope, do: Process.get(:pdt_not_set, "nope")
+
     test "a span that raises is an exception event with its banner", %{sid: sid} do
       attach(events: [[:pdt_tel, :work, :stop]])
 
       tracked(sid, fn ->
         try do
-          :telemetry.span([:pdt_tel, :work], %{}, fn -> String.to_integer("nope") end)
+          # Raised from a stdlib frame (test module frames are skipped), with
+          # the input read at runtime: Elixir 1.17 warns on a literal.
+          :telemetry.span([:pdt_tel, :work], %{}, fn -> String.to_integer(nope()) end)
         rescue
           ArgumentError -> :ok
         end

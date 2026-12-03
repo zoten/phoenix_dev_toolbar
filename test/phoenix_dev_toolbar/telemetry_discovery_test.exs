@@ -50,7 +50,10 @@ defmodule PhoenixDevToolbar.TelemetryDiscoveryTest do
 
   defp session, do: :sys.get_state(Discovery).run.session
   # session_info(:all) lists weak ids, the second element of a session.
-  defp live?({_ref, id}), do: id in :trace.session_info(:all)
+  # Through a variable: OTP 26 has no :trace module and must compile cleanly.
+  defp trace_mod, do: :trace
+
+  defp live?({_ref, id}), do: id in trace_mod().session_info(:all)
 
   test "finds the names a process and its tasks emit, with counts, names only" do
     pid = emitter()
@@ -100,9 +103,9 @@ defmodule PhoenixDevToolbar.TelemetryDiscoveryTest do
     dead = spawn(fn -> :ok end)
     ref = Process.monitor(dead)
     assert_receive {:DOWN, ^ref, :process, ^dead, _reason}
-    sessions = :trace.session_info(:all)
+    sessions = trace_mod().session_info(:all)
     assert {:error, :dead} = Discovery.start(dead, self())
-    assert :trace.session_info(:all) -- sessions == []
+    assert trace_mod().session_info(:all) -- sessions == []
   end
 
   test "a second start by the same owner replaces its run and session" do
