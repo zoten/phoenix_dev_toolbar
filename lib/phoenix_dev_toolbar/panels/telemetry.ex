@@ -223,6 +223,7 @@ defmodule PhoenixDevToolbar.Panels.Telemetry do
 
   defp rescan_error(:not_attached), do: "the Telemetry plugin is not attached"
   defp rescan_error(:init_failed), do: "the plugin's options failed, see the server log"
+  defp rescan_error(:crashed), do: "the refresh crashed, see the server log"
   defp rescan_error(:timeout), do: "it is still running, try again in a moment"
 
   @impl Phoenix.LiveComponent

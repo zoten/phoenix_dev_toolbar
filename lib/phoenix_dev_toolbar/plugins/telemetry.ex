@@ -145,12 +145,19 @@ defmodule PhoenixDevToolbar.Plugins.Telemetry do
 
   @doc false
   # Names pinned from the tab's discovery (ADR 18): attached until the node
-  # restarts, on top of the configured ones, after `Collector.refresh/1`.
+  # restarts or unpin/1, on top of the configured ones, after `Collector.refresh/1`.
   # Event names the emitter already created (atoms exist), at most @max_pins.
   @spec pin([:telemetry.event_name()]) :: :ok
   def pin(names) do
     pinned = Enum.take(Enum.uniq(pins() ++ names), @max_pins)
     :persistent_term.put(@pins, pinned)
+  end
+
+  @doc false
+  # Drops pins; a name also in the configuration stays attached after the refresh.
+  @spec unpin([:telemetry.event_name()]) :: :ok
+  def unpin(names) do
+    :persistent_term.put(@pins, pins() -- names)
   end
 
   @doc false

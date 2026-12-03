@@ -171,11 +171,12 @@ defmodule PhoenixDevToolbar.Collector do
   def refresh(plugin), do: locked(fn -> do_refresh(plugin) end)
 
   @doc """
-  `refresh/1` in a process of its own, waited for at most `timeout` ms: a
-  caller that dies (a panel closed mid-rescan) never stops it half way.
+  `refresh/1` in a process of its own, waited for at most `timeout` ms
+  (`:crashed` when that process dies): a caller that dies (a panel closed
+  mid-rescan) never stops it half way.
   """
   @spec refresh_detached(module(), timeout()) ::
-          :ok | {:error, :not_attached | :init_failed | :timeout}
+          :ok | {:error, :not_attached | :init_failed | :crashed | :timeout}
   def refresh_detached(plugin, timeout) do
     parent = self()
     {pid, ref} = spawn_monitor(fn -> send(parent, {:pdt_refreshed, self(), refresh(plugin)}) end)
@@ -186,7 +187,7 @@ defmodule PhoenixDevToolbar.Collector do
         result
 
       {:DOWN, ^ref, :process, ^pid, _reason} ->
-        {:error, :init_failed}
+        {:error, :crashed}
     after
       timeout ->
         Process.demonitor(ref, [:flush])
