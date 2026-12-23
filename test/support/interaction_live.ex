@@ -10,7 +10,7 @@ defmodule DemoWeb.InteractionLive do
 
   @impl Phoenix.LiveView
   def mount(params, _session, socket) do
-    subscribe(connected?(socket))
+    _ = subscribe(connected?(socket))
     {:ok, maybe_hold(socket, connected?(socket), params)}
   end
 
@@ -29,7 +29,7 @@ defmodule DemoWeb.InteractionLive do
   def handle_event("reference", _params, socket) do
     query("callback_1")
     query("callback_2")
-    Phoenix.PubSub.broadcast(DemoWeb.PubSub, "interaction:reload", :reload)
+    _ = Phoenix.PubSub.broadcast(DemoWeb.PubSub, "interaction:reload", :reload)
     {:noreply, start_async(socket, :load, fn -> query("task") end)}
   end
 
@@ -170,13 +170,15 @@ defmodule DemoWeb.InteractionLive do
   end
 
   defp wait do
-    Phoenix.PubSub.broadcast(DemoWeb.PubSub, @topic, {:task, self()})
+    _ = Phoenix.PubSub.broadcast(DemoWeb.PubSub, @topic, {:task, self()})
 
     receive do
       :release -> :ok
     end
   end
 
-  defp query(label),
-    do: DemoWeb.SQLiteRepo.query!("SELECT 1 /* #{label} */", [], stacktrace: true)
+  defp query(label) do
+    _ = DemoWeb.SQLiteRepo.query!("SELECT 1 /* #{label} */", [], stacktrace: true)
+    :ok
+  end
 end

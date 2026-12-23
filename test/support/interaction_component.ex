@@ -19,6 +19,8 @@ defmodule DemoWeb.InteractionComponent do
     """
   end
 
-  defp query(label),
-    do: DemoWeb.SQLiteRepo.query!("SELECT 1 /* #{label} */", [], stacktrace: true)
+  defp query(label) do
+    _ = DemoWeb.SQLiteRepo.query!("SELECT 1 /* #{label} */", [], stacktrace: true)
+    :ok
+  end
 end
