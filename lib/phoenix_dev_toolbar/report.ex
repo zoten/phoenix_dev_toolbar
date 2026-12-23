@@ -37,7 +37,9 @@ defmodule PhoenixDevToolbar.Report do
   While the toolbar is disabled every function returns `[]` or `nil`.
 
   Every read runs in the caller's process and copies at most a few sessions'
-  capped events: nothing runs in the host's request or LiveView processes.
+  capped events: nothing runs in the host's request or LiveView processes,
+  except that `interaction/2` asks the page's LiveViews whether they have async
+  tasks in flight.
   EXPLAIN and the process actions are not part of this API.
   """
 
@@ -49,6 +51,7 @@ defmodule PhoenixDevToolbar.Report do
   alias PhoenixDevToolbar.Plugins
   alias PhoenixDevToolbar.QueryFrames
   alias PhoenixDevToolbar.Report.Compare
+  alias PhoenixDevToolbar.Report.Idle
   alias PhoenixDevToolbar.Report.Interaction
   alias PhoenixDevToolbar.Report.Markdown
   alias PhoenixDevToolbar.Session
@@ -570,7 +573,8 @@ defmodule PhoenixDevToolbar.Report do
   from the callback's start to the last activity read with it.
 
   `total` is split into four buckets that do not overlap: `callback` (run by
-  the callback itself: certain), `tasks` (run by the async tasks it started,
+  the callback itself: certain, except for a detached process of an earlier
+  event that had not queried yet), `tasks` (run by the async tasks it started,
   `started` of them: certain), `follow_up` (owned by another callback or render
   of the window: likely) and `inferred` (owned by none, such as `handle_info`
   and `handle_async`: a guess, which may hold another tab's broadcast or a
@@ -578,10 +582,12 @@ defmodule PhoenixDevToolbar.Report do
   counted in `transactions` and `noise`. `groups` lists the counted queries,
   most first, at most 50 of `groups_total`.
 
-  `settled` is false while a task of the event runs or the page has not been
-  quiet for `quiet_ms`; `overlapped` is true when another event ran before this
-  one settled, or an earlier event's task ran in it. Pin a count as a budget
-  only when `usable`; otherwise `reason` says what to do.
+  `settled` is false while a task of the event runs, a LiveView of the page has
+  async tasks in flight or does not answer, or the page has not been quiet for
+  `quiet_ms`; `overlapped` is true when another event ran before this one
+  settled, or a task that was already running queried during it. Pin a count as
+  a budget only when `usable`; otherwise `reason` says what to do. An unusable
+  result still has all its numbers.
   """
   @type interaction :: %{
           sid: sid(),
@@ -910,12 +916,17 @@ defmodule PhoenixDevToolbar.Report do
   tasks it started, the callbacks and renders after it and the `handle_info` and
   `handle_async` that follow; nil without such a page or event.
 
+  Trigger the event once, wait a second, then read. When the page is connected,
+  its LiveViews are asked whether async tasks are in flight, which takes at
+  most 1 s.
+
   Options: `event:` (the event's name, its newest occurrence; default the newest
   `handle_event`) and `quiet_ms:` (default #{@quiet_ms}). The window opens at
-  the callback's start and closes at the page's next `handle_event`, or at the
+  the callback's start and closes at the page's next `handle_event`, at the
   first silence longer than `quiet_ms` with no later query of the event's own
-  tasks. Those tasks' queries always count; queries of tasks already running, or
-  started by another event, never do. See `t:interaction/0`.
+  tasks, or after 30 s without a pause. Those tasks' queries always count;
+  queries of tasks already running, or started by another event, never do. See
+  `t:interaction/0`.
 
       Report.latest(path: "/posts") |> Report.interaction(event: "save")
       #=> %{total: %{count: 5, total_us: 920}, callback: %{count: 2, ...},
@@ -925,10 +936,11 @@ defmodule PhoenixDevToolbar.Report do
   def interaction(target, opts \\ []) do
     quiet_ms = quiet_ms(Keyword.get(opts, :quiet_ms, @quiet_ms))
     now = System.system_time(:microsecond)
-    # Liveness is read before the events: a task that ends in between has its
-    # queries in the second read, and is not reported as done without them.
-    {_sessions, events} = read(target, [])
+    # Liveness and idleness are read before the events: what ends in between has
+    # its queries in the second read, and is not reported as done without them.
+    {sessions, events} = read(target, [])
     alive = events |> Interaction.started_tasks() |> Enum.filter(&alive?/1) |> MapSet.new()
+    idle? = Idle.idle?(sessions)
     {sessions, events} = read(target, [])
 
     Interaction.build(events, sessions,
@@ -936,6 +948,7 @@ defmodule PhoenixDevToolbar.Report do
       quiet_ms: quiet_ms,
       now: now,
       alive?: &MapSet.member?(alive, &1),
+      idle?: idle?,
       patterns: caller_patterns()
     )
   end

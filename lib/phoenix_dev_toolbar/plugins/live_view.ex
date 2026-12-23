@@ -41,8 +41,6 @@ defmodule PhoenixDevToolbar.Plugins.LiveView do
   @id_inspect [limit: 5, printable_limit: 128]
   # The tasks in flight when the current `handle_event` started (ADR 02).
   @async_key {PhoenixDevToolbar.Plugins.LiveView, :async_running}
-  # `LiveViewCompat.async_pids/1` lists no more: a full snapshot may miss some.
-  @async_pids 20
 
   @impl PhoenixDevToolbar.Plugin
   def telemetry_events(_config) do
@@ -112,7 +110,8 @@ defmodule PhoenixDevToolbar.Plugins.LiveView do
   ## Callbacks
 
   defp snapshot(%{socket: %Socket{} = socket}) do
-    Process.put(@async_key, LiveViewCompat.async_pids(socket))
+    running = {LiveViewCompat.async_pids(socket), LiveViewCompat.async_overflow?(socket)}
+    Process.put(@async_key, running)
     :skip
   end
 
@@ -151,17 +150,27 @@ defmodule PhoenixDevToolbar.Plugins.LiveView do
     %{}
   end
 
+  # What is in flight after any other callback: a later event must not take
+  # those tasks for its own.
+  defp async_data(_callback, :stop, socket),
+    do: %{async_inflight: LiveViewCompat.async_pids(socket)}
+
   defp async_data(_callback, _stage, _socket), do: %{}
 
-  # No snapshot (attached mid callback) or a full one: which tasks are new is
+  # No snapshot (attached mid callback) or a partial one: which tasks are new is
   # unknown, so none is credited.
-  defp started(nil, _socket), do: %{async_running: [], async_pids: []}
+  defp started(nil, _socket), do: %{async_running: [], async_pids: [], async_more: false}
 
-  defp started(running, _socket) when length(running) >= @async_pids,
-    do: %{async_running: running, async_pids: []}
+  defp started({running, true}, _socket),
+    do: %{async_running: running, async_pids: [], async_more: true}
 
-  defp started(running, socket),
-    do: %{async_running: running, async_pids: LiveViewCompat.async_pids(socket) -- running}
+  defp started({running, false}, socket) do
+    %{
+      async_running: running,
+      async_pids: LiveViewCompat.async_pids(socket) -- running,
+      async_more: LiveViewCompat.async_overflow?(socket)
+    }
+  end
 
   defp params(callback, %{params: params}) when callback in [:handle_event, :handle_params],
     do: Truncate.preview(params, @params_bytes)

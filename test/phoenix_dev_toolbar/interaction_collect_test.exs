@@ -42,6 +42,16 @@ defmodule PhoenixDevToolbar.InteractionCollectTest do
     release(host, task)
   end
 
+  test "the other callbacks store what is in flight" do
+    {_host, sid} = visit("/demo/interaction?mount_task=1")
+    assert_receive {:task, task}
+    live = Enum.find(PhoenixDevToolbar.Report.sessions(kind: :live_view), &(&1.parent == sid))
+    mount = Enum.find(Store.events(live.sid), &(&1.data[:callback] == :mount))
+
+    assert mount.data.async_inflight == [task]
+    send(task, :release)
+  end
+
   test "a component event stores its own component's tasks", context do
     %{host: host, live_sid: sid} = context
     host |> element("#component-load") |> render_click()
@@ -60,6 +70,7 @@ defmodule PhoenixDevToolbar.InteractionCollectTest do
 
     for data <- callbacks, data.callback != :handle_event do
       refute Map.has_key?(data, :async_pids)
+      assert data.async_inflight == []
     end
   end
 

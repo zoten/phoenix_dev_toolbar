@@ -155,6 +155,21 @@ defmodule PhoenixDevToolbar.LiveViewCompatTest do
       assert length(LiveViewCompat.async_pids(%Socket{private: %{live_async: async}})) == 20
     end
 
+    test "tells when there are more than it lists" do
+      more = fn n -> %Socket{private: %{live_async: Map.new(1..n, &{&1, {nil, self(), :a}})}} end
+
+      refute LiveViewCompat.async_overflow?(%Socket{private: %{}})
+      refute LiveViewCompat.async_overflow?(more.(20))
+      assert LiveViewCompat.async_overflow?(more.(21))
+    end
+
+    test "a process that is gone has no task in flight" do
+      {pid, ref} = spawn_monitor(fn -> :ok end)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}
+
+      refute LiveViewCompat.async_in_flight?(pid)
+    end
+
     test "a changed internal shape gives [] and warns once" do
       log =
         capture_log(fn ->

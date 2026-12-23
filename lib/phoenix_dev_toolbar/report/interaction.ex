@@ -11,6 +11,12 @@ defmodule PhoenixDevToolbar.Report.Interaction do
 
   @sql_preview 160
   @max_groups 50
+  # A window never outlives this much activity without a pause.
+  @cap_us 30_000_000
+  # Activity this soon after the silence that closed the window may belong to it.
+  @after_us 10_000_000
+  # A page active this long without a pause polls: waiting will not settle it.
+  @polling_us 10_000_000
   @buckets [:callback, :tasks, :follow_up, :inferred]
 
   @type opts :: [
@@ -18,6 +24,7 @@ defmodule PhoenixDevToolbar.Report.Interaction do
           quiet_ms: pos_integer(),
           now: integer(),
           alive?: (pid() -> boolean()),
+          idle?: boolean(),
           patterns: [QueryFrames.pattern()]
         ]
 
@@ -28,7 +35,8 @@ defmodule PhoenixDevToolbar.Report.Interaction do
 
   @doc """
   `events` and `sessions` are those of one page. `:now` is in the events' unit
-  (system time, microseconds). Nil without a matching `handle_event`.
+  (system time, microseconds), `:idle?` false when a LiveView of the page has
+  tasks in flight or did not answer. Nil without a matching `handle_event`.
   """
   @spec build([Event.t()], [Session.t()], opts()) ::
           PhoenixDevToolbar.Report.interaction() | nil
@@ -58,42 +66,43 @@ defmodule PhoenixDevToolbar.Report.Interaction do
     start = start(event)
     own = MapSet.new(tasks(event))
     others = Enum.reject(handled, &(&1.seq == event.seq))
-
-    foreign =
-      MapSet.new(Enum.flat_map(others, &tasks/1) ++ Map.get(event.data, :async_running, []))
-
-    earlier = others |> Enum.filter(&({start(&1), &1.seq} < {start, event.seq})) |> pids_of()
-
     queries = for %Event{plugin: :ecto, kind: :query} = query <- events, do: query
     {mine, rest} = Enum.split_with(queries, &ran_by?(&1, own))
 
     bounds = %{
       next: next_start(others, start, event.seq),
       own_last: mine |> Enum.map(&start/1) |> Enum.max(fn -> nil end),
-      quiet_us: quiet_us
+      quiet_us: quiet_us,
+      # The callback itself is not held to the cap: it is measured from its end.
+      since: event.at
     }
 
-    {window, closed, latest} = events |> activity(event, start) |> walk(event.at, bounds)
+    walked = events |> activity(event, start) |> walk(event.at, bounds)
+    in_window = MapSet.new(walked.items, & &1.seq)
 
-    in_window = MapSet.new(window, & &1.seq)
+    {already_running, counted_rest} =
+      rest
+      |> Enum.filter(&(MapSet.member?(in_window, &1.seq) or same_span?(&1, event)))
+      |> Enum.split_with(foreign(event, others, events, queries))
 
-    others_queries =
-      Enum.filter(rest, fn query ->
-        (MapSet.member?(in_window, query.seq) or same_span?(query, event)) and
-          not ran_by?(query, foreign)
-      end)
-
-    counted = Enum.sort_by(mine ++ others_queries, & &1.seq)
-    finish = Enum.max([latest | Enum.map(mine, & &1.at)])
+    counted = Enum.sort_by(mine ++ counted_rest, & &1.seq)
+    finish = Enum.max([walked.latest | Enum.map(mine, & &1.at)])
+    quiet? = Keyword.fetch!(opts, :now) - finish >= quiet_us
 
     state = %{
       error: event.data[:error],
       dropped?: Enum.any?(sessions, &(&1.dropped > 0)),
-      trimmed?: trim_reached?([event | window ++ counted], counted, queries, sessions, start),
-      next?: closed == :next,
-      earlier?: Enum.any?(window, &(&1.plugin == :ecto and ran_by?(&1, earlier))),
+      trimmed?:
+        trim_reached?([event | walked.items ++ counted], counted, queries, sessions, start),
+      more?: event.data[:async_more] == true,
+      already?: Map.get(event.data, :async_running, []) != [] or already_running != [],
+      next?: walked.closed == :next,
       running?: Enum.any?(own, Keyword.fetch!(opts, :alive?)),
-      quiet?: Keyword.fetch!(opts, :now) - finish >= quiet_us
+      idle?: Keyword.fetch!(opts, :idle?),
+      polling?: walked.closed == :cap or (not quiet? and finish - walked.since > @polling_us),
+      resumed?:
+        resumed?(walked, bounds.next, MapSet.size(own) > 0 or led_to_tasks?(walked, event)),
+      quiet?: quiet?
     }
 
     result(event, counted, events, state, Keyword.fetch!(opts, :patterns), %{
@@ -102,9 +111,56 @@ defmodule PhoenixDevToolbar.Report.Interaction do
     })
   end
 
-  defp tasks(%Event{data: data}), do: Map.get(data, :async_pids, [])
+  # Whether a query belongs to a task that is not the event's: one already
+  # running at its start, one another event started, one a callback listed
+  # before it, or a detached process that had queried the page before.
+  defp foreign(event, others, events, queries) do
+    listed =
+      for %Event{plugin: :live_view, kind: :callback, seq: seq, data: data} <- events,
+          seq < event.seq,
+          key <- [:async_pids, :async_inflight, :async_running],
+          pid <- Map.get(data, key, []),
+          do: pid
 
-  defp pids_of(events), do: events |> Enum.flat_map(&tasks/1) |> MapSet.new()
+    pids =
+      MapSet.new(
+        listed ++
+          Enum.flat_map(others, &tasks/1) ++ Map.get(event.data, :async_running, [])
+      )
+
+    detached =
+      for %Event{data: %{pids: [pid | _]}} = query <- queries,
+          query.seq < event.seq and not same_span?(query, event),
+          into: MapSet.new(),
+          do: pid
+
+    fn query -> ran_by?(query, pids) or detached?(query, detached) end
+  end
+
+  # A child process (not the page's own) seen querying before the event.
+  defp detached?(%Event{data: %{caller?: true, pids: [pid | _]}}, seen),
+    do: MapSet.member?(seen, pid)
+
+  defp detached?(_query, _seen), do: false
+
+  # Whether a callback of the window left tasks in flight that the event's
+  # callback did not: they are likely its consequence.
+  defp led_to_tasks?(walked, event) do
+    running = Map.get(event.data, :async_running, [])
+
+    Enum.any?(walked.items, fn %Event{data: data} ->
+      Map.get(data, :async_inflight, []) -- running != []
+    end)
+  end
+
+  # Activity after the silence that closed the window, before the next event:
+  # at any distance when the event started tasks.
+  defp resumed?(%{closed: {:quiet, at}, latest: latest}, next, tasks?),
+    do: (next == nil or at < next) and (tasks? or at - latest <= @after_us)
+
+  defp resumed?(_walked, _next, _tasks?), do: false
+
+  defp tasks(%Event{data: data}), do: Map.get(data, :async_pids, [])
 
   # An event occupies `[at - duration, at]`.
   defp start(%Event{at: at, duration: duration}), do: at - (duration || 0)
@@ -137,24 +193,40 @@ defmodule PhoenixDevToolbar.Report.Interaction do
   defp activity?(%Event{plugin: :live_view, kind: kind}), do: kind in [:callback, :render]
   defp activity?(_event), do: false
 
-  # `{items in the window, :open | :quiet | :next, latest end in it}`.
-  defp walk(items, latest, bounds), do: walk(items, latest, bounds, [])
+  # The items of the window, what closed it (`:open`, `:next`, `:cap` or
+  # `{:quiet, start of what came after}`), the latest end in it and the start of
+  # its last run of activity without a pause.
+  defp walk(items, latest, bounds), do: walk(items, latest, bounds.since, bounds, [])
 
-  defp walk([], latest, _bounds, acc), do: {acc, :open, latest}
+  defp walk([], latest, since, _bounds, acc), do: walked(acc, :open, latest, since)
 
-  defp walk([item | rest], latest, bounds, acc) do
+  defp walk([item | rest], latest, since, bounds, acc) do
     at = start(item)
+    pause? = at - latest > bounds.quiet_us
 
     cond do
-      quiet_gap?(at, latest, bounds) -> {acc, :quiet, latest}
-      is_integer(bounds.next) and at >= bounds.next -> {acc, :next, latest}
-      true -> walk(rest, max(latest, item.at), bounds, [item | acc])
+      quiet_gap?(pause?, at, bounds.own_last) ->
+        walked(acc, {:quiet, at}, latest, since)
+
+      is_integer(bounds.next) and at >= bounds.next ->
+        walked(acc, :next, latest, since)
+
+      not pause? and at - since > @cap_us ->
+        walked(acc, :cap, latest, since)
+
+      true ->
+        walk(rest, max(latest, item.at), run_start(pause?, at, since), bounds, [item | acc])
     end
   end
 
+  defp walked(items, closed, latest, since),
+    do: %{items: items, closed: closed, latest: latest, since: since}
+
+  defp run_start(true, at, _since), do: at
+  defp run_start(false, _at, since), do: since
+
   # A silence longer than `quiet_ms`, unless the event's own tasks query later.
-  defp quiet_gap?(at, latest, %{quiet_us: quiet_us, own_last: own_last}),
-    do: at - latest > quiet_us and (own_last == nil or own_last < at)
+  defp quiet_gap?(pause?, at, own_last), do: pause? and (own_last == nil or own_last < at)
 
   # The Store trims the oldest first: a session that still holds a query from
   # before the event lost none of the event's.
@@ -208,8 +280,8 @@ defmodule PhoenixDevToolbar.Report.Interaction do
       noise: tally(noise),
       groups: Enum.take(groups, @max_groups),
       groups_total: length(groups),
-      settled: not state.running? and state.quiet?,
-      overlapped: state.next? or state.earlier?,
+      settled: not state.running? and state.idle? and state.quiet?,
+      overlapped: state.next? or state.already?,
       usable: reason == nil,
       reason: reason
     })
@@ -249,7 +321,7 @@ defmodule PhoenixDevToolbar.Report.Interaction do
   end
 
   defp preview(%Event{data: %{sql: sql}}) when is_binary(sql),
-    do: Truncate.prefix(sql, @sql_preview)
+    do: sql |> String.replace_invalid() |> Truncate.prefix(@sql_preview)
 
   defp preview(_query), do: nil
 
@@ -265,14 +337,32 @@ defmodule PhoenixDevToolbar.Report.Interaction do
   defp reason(%{trimmed?: true}),
     do: "Trimming reached this event's queries: reload the page and trigger the event again."
 
+  defp reason(%{more?: true}),
+    do: "More than 20 async tasks at once: the count may be short."
+
+  defp reason(%{already?: true}),
+    do:
+      "A task was already running when the event started: wait for it, then trigger the " <>
+        "event again."
+
   defp reason(%{next?: true}),
     do: "Another event ran before this one settled: trigger it alone."
 
-  defp reason(%{earlier?: true}),
-    do: "A task of an earlier event was still running: wait for it, then trigger this one alone."
-
   defp reason(%{running?: true}),
     do: "A task this event started is still running: read it again when done."
+
+  defp reason(%{idle?: false}),
+    do: "The LiveView is busy or has async tasks in flight: read it again when they are done."
+
+  defp reason(%{polling?: true}),
+    do:
+      "The page keeps running on its own (a poll or steady broadcasts): trust only callback " <>
+        "and tasks, or pause it and trigger the event again."
+
+  defp reason(%{resumed?: true}),
+    do:
+      "Something ran after a silence: read again with a larger quiet_ms. If that never " <>
+        "settles, the page polls: trust only callback and tasks."
 
   defp reason(%{quiet?: false}), do: "Not settled yet: read it again after quiet_ms."
   defp reason(_state), do: nil

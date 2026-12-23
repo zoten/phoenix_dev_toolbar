@@ -5,6 +5,7 @@ defmodule PhoenixDevToolbar.LiveViewCompat do
 
   require Logger
 
+  alias Phoenix.LiveView.Channel
   alias Phoenix.LiveView.Socket
   alias PhoenixDevToolbar.LiveViewCompat
   alias PhoenixDevToolbar.Truncate
@@ -14,6 +15,7 @@ defmodule PhoenixDevToolbar.LiveViewCompat do
   @async_pids 20
   @warned {LiveViewCompat, :warned, :push_events}
   @warned_async {LiveViewCompat, :warned, :async}
+  @warned_in_flight {LiveViewCompat, :warned, :in_flight}
 
   @type info :: %{
           id: String.t(),
@@ -142,6 +144,40 @@ defmodule PhoenixDevToolbar.LiveViewCompat do
   def async_pids(%Socket{private: %{live_async: _other}}), do: async_unavailable()
   def async_pids(%Socket{}), do: []
 
+  @doc "Whether the socket holds more tasks than `async_pids/1` lists."
+  @spec async_overflow?(Socket.t()) :: boolean()
+  def async_overflow?(%Socket{private: %{live_async: %{} = async}}),
+    do: map_size(async) > @async_pids
+
+  def async_overflow?(%Socket{}), do: false
+
+  @doc """
+  Whether the LiveView process `pid` has async tasks in flight, its own or its
+  LiveComponents'. A `GenServer.call` into the LiveView, without a timeout on
+  LiveView 1.2: call it from a process that can be killed. A process that is
+  gone has none.
+
+  Uses `Phoenix.LiveView.Channel.async_pids/1`, private to LiveView (it copies
+  no socket and no assigns). Without it, or with another answer, the tasks are
+  unknown and reported as in flight, with one warning per node.
+  """
+  @spec async_in_flight?(pid()) :: boolean()
+  def async_in_flight?(pid) when is_pid(pid) do
+    case Code.ensure_loaded?(Channel) and function_exported?(Channel, :async_pids, 1) do
+      true -> pid |> Channel.async_pids() |> in_flight()
+      false -> in_flight(:unavailable)
+    end
+  catch
+    :exit, _reason -> false
+  end
+
+  defp in_flight({:ok, pids}) when is_list(pids), do: pids != []
+
+  defp in_flight(_other) do
+    warn_once(@warned_in_flight, "async tasks of a LiveView unreadable", "live_async")
+    true
+  end
+
   # Walks the map entry by entry: a huge one never becomes a list.
   defp take_async(:none, _left, pids), do: pids
   defp take_async(_next, 0, pids), do: pids
@@ -193,6 +229,7 @@ defmodule PhoenixDevToolbar.LiveViewCompat do
   def reset_warnings do
     _ = :persistent_term.erase(@warned)
     _ = :persistent_term.erase(@warned_async)
+    _ = :persistent_term.erase(@warned_in_flight)
     :ok
   end
 end

@@ -144,7 +144,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       tool(
         "page_interaction",
         "Count the queries of one click",
-        "The queries one LiveView event caused: in its callback, the async tasks it started, the renders after it and the handle_info and handle_async that follow. A number to pin as a test budget. Reads the newest handle_event of the page, or the newest named event. total is split into buckets that do not overlap: callback (run by the event's callback, certain), tasks (by the tasks it started, certain; started says how many), follow_up (in other callbacks and renders of the window, likely), inferred (no callback owns them: handle_info, handle_async; a guess, which may hold another tab's broadcast or a poll). The window ends at the page's next event or after quiet_ms without activity; the event's own task queries always count. transactions and noise are counted apart. groups lists the queries by bucket, caller and SQL. Do not pin a count as a budget when usable is false: reason says what to do. A test's count can differ: seed data, caches, job settings such as Oban inline, the dead render, and async work the test does not wait for.",
+        "Trigger the event once in a browser, wait a second, call this; when usable is false, do what reason says. Counts the queries one LiveView event caused, a number to pin as a test budget: the newest handle_event of the page, or the newest named event. total is split into buckets that do not overlap: callback (run by the event's callback; certain except for a detached process of an earlier event that had not queried yet), tasks (by the async tasks it started, certain; started says how many), follow_up (in other callbacks and renders of the window, likely), inferred (no callback owns them: handle_info, handle_async; a guess, which may hold another tab's broadcast or a poll). The window ends at the page's next event or after quiet_ms without activity; the event's own task queries always count. transactions and noise are counted apart. groups lists the queries by bucket, caller and SQL. An unusable result still has its numbers: do not pin them. A test's count can differ: seed data, caches, job settings such as Oban inline, the dead render, and async work the test does not wait for. What stays invisible even when usable: a detached Task.start or spawn that has not queried yet, a start_async replaced by the same key, processes without $callers.",
         Map.merge(page_props(), %{
           "event" => %{
             "type" => "string",
@@ -1064,9 +1064,12 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       "No LiveView event is captured on this page: a curl or dead render capture has none. " <>
         "Open the page in a browser, trigger the event, then call again."
 
+  defp no_event_message(_names, nil),
+    do: "No LiveView event could be read on this page: call again."
+
   defp no_event_message(names, event),
     do:
-      "No #{inspect(String.slice(to_string(event), 0, 128))} event on this page. " <>
+      "No #{inspect(String.slice(event, 0, 128))} event on this page. " <>
         "Captured events: #{Enum.map_join(names, ", ", &inspect/1)}."
 
   defp no_page, do: "No page captured. " <> @no_page_hint

@@ -7,7 +7,6 @@ defmodule PhoenixDevToolbar.InteractionTest do
   import PhoenixDevToolbar.PageHelpers
 
   alias PhoenixDevToolbar.Report
-  alias PhoenixDevToolbar.Report.Interaction
 
   setup context do
     :ok = sqlite_plugins(context)
@@ -32,22 +31,6 @@ defmodule PhoenixDevToolbar.InteractionTest do
   defp counts(result),
     do: Map.new([:total, :callback, :tasks, :follow_up, :inferred], &{&1, result[&1].count})
 
-  # The same page read a minute from now, without waiting for it.
-  defp later(sid) do
-    sessions = [Report.latest(kind: :request), Report.latest(kind: :live_view)]
-    assert [^sid, _live] = Enum.map(sessions, & &1.sid)
-
-    events =
-      sessions |> Enum.flat_map(&PhoenixDevToolbar.Store.events(&1.sid)) |> Enum.sort_by(& &1.seq)
-
-    Interaction.build(events, sessions,
-      quiet_ms: 500,
-      now: System.system_time(:microsecond) + 60_000_000,
-      alive?: &Process.alive?/1,
-      patterns: []
-    )
-  end
-
   test "one click: the callback, its task, its handle_info and its handle_async" do
     {host, sid} = open()
     render_hook(host, "reference", %{})
@@ -66,7 +49,6 @@ defmodule PhoenixDevToolbar.InteractionTest do
     refute result.overlapped
     # Read right away: quiet_ms has not passed.
     assert %{settled: false, usable: false, reason: "Not settled yet" <> _} = result
-    assert %{settled: true, usable: true, reason: nil, total: %{count: 5}} = later(sid)
   end
 
   test "not settled while its task runs" do
@@ -80,14 +62,17 @@ defmodule PhoenixDevToolbar.InteractionTest do
     release(host, task)
   end
 
-  test "a task started by mount is not the click's" do
+  test "a task started by mount is not the click's, and what follows it is flagged" do
     {host, sid} = open("/demo/interaction?mount_task=1")
     assert_receive {:task, task}
     render_hook(host, "one", %{})
     release(host, task)
 
-    assert %{total: %{count: 1}, tasks: %{count: 0, started: 0}, overlapped: false} =
-             Report.interaction(sid)
+    # Its query is left out; its handle_async cannot be told from the click's.
+    assert %{total: %{count: 2}, inferred: %{count: 1}, tasks: %{count: 0, started: 0}} =
+             result = Report.interaction(sid)
+
+    assert %{usable: false, reason: "A task was already running" <> _} = result
   end
 
   test "a second click overlaps the first, whose late task query stays its own" do
@@ -103,7 +88,7 @@ defmodule PhoenixDevToolbar.InteractionTest do
     assert counts(first) == %{total: 1, callback: 0, tasks: 1, follow_up: 0, inferred: 0}
     assert %{overlapped: true, usable: false, reason: "Another event ran" <> _} = first
     assert counts(second) == %{total: 1, callback: 1, tasks: 0, follow_up: 0, inferred: 0}
-    assert %{overlapped: true, usable: false, reason: "A task of an earlier event" <> _} = second
+    assert %{overlapped: true, usable: false, reason: "A task was already running" <> _} = second
   end
 
   test "assign_async" do

@@ -13,6 +13,13 @@ defmodule PhoenixDevToolbar.Report.InteractionTest do
   @task :task
   @other_task :other_task
 
+  @already_running "A task was already running when the event started: wait for it, then " <>
+                     "trigger the event again."
+  @polling "The page keeps running on its own (a poll or steady broadcasts): trust only " <>
+             "callback and tasks, or pause it and trigger the event again."
+  @resumed "Something ran after a silence: read again with a larger quiet_ms. If that never " <>
+             "settles, the page polls: trust only callback and tasks."
+
   # Pids are only compared: atoms stand for them.
   defp callback(seq, at, opts \\ []) do
     data = %{
@@ -21,6 +28,8 @@ defmodule PhoenixDevToolbar.Report.InteractionTest do
       component: Keyword.get(opts, :component),
       event: Keyword.get(opts, :event, "save"),
       error: Keyword.get(opts, :error),
+      async_more: Keyword.get(opts, :more, false),
+      async_inflight: Keyword.get(opts, :inflight, []),
       async_pids: Keyword.get(opts, :async, []),
       async_running: Keyword.get(opts, :running, [])
     }
@@ -35,7 +44,8 @@ defmodule PhoenixDevToolbar.Report.InteractionTest do
       sql: Keyword.get(opts, :sql, "SELECT 1"),
       stacktrace: Keyword.get(opts, :stacktrace, []),
       result: Keyword.get(opts, :result, {:ok, 1}),
-      pids: Keyword.get(opts, :pids, [@lv])
+      pids: Keyword.get(opts, :pids, [@lv]),
+      caller?: Keyword.get(opts, :caller?, false)
     }
 
     event(seq, :ecto, :query, data, at, Keyword.put_new(opts, :us, 1))
@@ -61,12 +71,13 @@ defmodule PhoenixDevToolbar.Report.InteractionTest do
     {sessions, opts} = Keyword.pop(opts, :sessions, [session()])
     {alive, opts} = Keyword.pop(opts, :alive, [])
     {now, opts} = Keyword.pop(opts, :now, 100_000)
+    {idle?, opts} = Keyword.pop(opts, :idle?, true)
 
     Interaction.build(
       events,
       sessions,
       Keyword.merge(
-        [quiet_ms: 500, now: now * 1000, alive?: &(&1 in alive), patterns: []],
+        [quiet_ms: 500, now: now * 1000, alive?: &(&1 in alive), idle?: idle?, patterns: []],
         opts
       )
     )
@@ -203,8 +214,7 @@ defmodule PhoenixDevToolbar.Report.InteractionTest do
       assert second.overlapped
       refute second.usable
 
-      assert second.reason ==
-               "A task of an earlier event was still running: wait for it, then trigger this one alone."
+      assert second.reason == @already_running
     end
 
     test "a next event after the quiet time does not overlap" do
@@ -213,18 +223,136 @@ defmodule PhoenixDevToolbar.Report.InteractionTest do
       assert %{overlapped: false, usable: true} = build(events, event: "first")
     end
 
-    test "a task already running is not credited, and alone does not overlap" do
+    test "a task already running is not credited, and makes the count unusable" do
       events = [
         query(1, 995, span: 2, pids: [@other_task, @lv]),
         callback(2, 1000, span: 2, running: [@other_task]),
         query(3, 1010, pids: [@other_task, @lv])
       ]
 
-      assert %{total: %{count: 0}, overlapped: false, usable: true} = build(events)
+      assert %{total: %{count: 0}, usable: false, reason: @already_running} = build(events)
+    end
+
+    test "stops after 30 s of activity without a pause" do
+      events = [callback(1, 1000) | for(n <- 1..100, do: query(n + 1, 1000 + n * 400, []))]
+      result = build(events)
+
+      assert result.inferred.count == 75
+      assert result.usable == false
+      assert result.reason == @polling
+    end
+
+    test "a silence bridged by the event's task is a pause" do
+      events = [
+        callback(1, 1000, async: [@task]),
+        query(2, 45_000, pids: [@task, @lv]),
+        query(3, 45_010, [])
+      ]
+
+      assert %{total: %{count: 2}, usable: true} = build(events)
+    end
+  end
+
+  describe "tasks and processes that are not the event's" do
+    test "a task a callback listed before the event, and what it lands in" do
+      events = [
+        callback(1, 100, callback: :mount, event: nil, inflight: [@other_task]),
+        callback(2, 1000),
+        query(3, 1100, pids: [@other_task, @lv]),
+        query(4, 1110, [])
+      ]
+
+      assert %{total: %{count: 1}, usable: false, reason: @already_running} = build(events)
+    end
+
+    test "a task first listed inside the window is the event's consequence" do
+      events = [
+        callback(1, 1000),
+        callback(2, 1020, callback: :handle_params, event: nil, inflight: [@other_task]),
+        query(3, 1100, pids: [@other_task, @lv])
+      ]
+
+      assert %{total: %{count: 1}, inferred: %{count: 1}, usable: true} = build(events)
+    end
+
+    test "a detached process that had queried before, even in the callback's span" do
+      events = [
+        query(1, 100, span: 7, pids: [:detached, @lv], caller?: true),
+        query(2, 995, span: 9, pids: [:detached, @lv], caller?: true),
+        query(3, 996, span: 9, pids: [:child, @lv], caller?: true),
+        callback(4, 1000, span: 9)
+      ]
+
+      assert %{total: %{count: 1}, callback: %{count: 1}, reason: @already_running} =
+               build(events)
+    end
+
+    test "a child that queries twice in the callback stays in it" do
+      events = [
+        query(1, 995, span: 9, pids: [:child, @lv], caller?: true),
+        query(2, 996, span: 9, pids: [:child, @lv], caller?: true),
+        callback(3, 1000, span: 9)
+      ]
+
+      assert %{callback: %{count: 2}, usable: true} = build(events)
+    end
+  end
+
+  describe "activity after a silence" do
+    test "within 10 s of the window's end it may belong to the event" do
+      result = build([callback(1, 1000), query(2, 9000, [])])
+
+      assert %{total: %{count: 0}, usable: false, reason: @resumed} = result
+    end
+
+    test "more than 10 s later it does not, without tasks" do
+      assert %{usable: true} = build([callback(1, 1000), query(2, 12_000, [])])
+    end
+
+    test "at any distance when the event started tasks" do
+      events = [callback(1, 1000, async: [@task]), query(2, 60_000, [])]
+
+      assert %{usable: false, reason: @resumed} = build(events)
+    end
+
+    test "at any distance when a callback of the window left a task in flight" do
+      events = [
+        callback(1, 1000),
+        callback(2, 1020, callback: :handle_params, event: nil, inflight: [@other_task]),
+        query(3, 60_000, [])
+      ]
+
+      assert %{usable: false, reason: @resumed} = build(events)
+    end
+
+    test "not the next event's" do
+      events = [callback(1, 1000, event: "first"), callback(2, 3000), query(3, 3010, [])]
+
+      assert %{usable: true} = build(events, event: "first")
     end
   end
 
   describe "usable" do
+    test "not with more than 20 tasks" do
+      assert %{usable: false, reason: "More than 20 async tasks at once" <> _} =
+               build([callback(1, 1000, more: true)])
+    end
+
+    test "not while a LiveView of the page is busy or has tasks in flight" do
+      result = build([callback(1, 1000)], idle?: false)
+
+      assert %{settled: false, usable: false} = result
+
+      assert result.reason ==
+               "The LiveView is busy or has async tasks in flight: read it again when they are done."
+    end
+
+    test "a page active for more than 10 s is not told to wait" do
+      events = [callback(1, 1000) | for(n <- 1..30, do: query(n + 1, 1000 + n * 400, []))]
+
+      assert %{settled: false, reason: @polling} = build(events, now: 13_100)
+    end
+
     test "not while a task of the event runs" do
       result = build([callback(1, 1000, async: [@task])], alive: [@task])
 

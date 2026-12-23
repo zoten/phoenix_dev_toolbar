@@ -110,12 +110,15 @@ like `Event.plugin`. A request without LiveView callbacks is one span.
 - **Async tasks**: the tasks of `start_async`, `assign_async` and `stream_async` in flight
   wait in `socket.private.live_async` (`key => {ref, pid, kind}`, same in 1.1 and 1.2), a
   component's in its own socket. `LiveViewCompat.async_pids/1` returns at most 20 pids, `[]`
-  for any other shape (one warning per node). At the `:start` of a `handle_event` (of a
-  LiveView or a LiveComponent) they are kept in the process dictionary; its `:stop` callback
-  event stores them as `async_running` and the ones listed only now as `async_pids`, so a
-  task started earlier is never credited to it. The `:start` records nothing. `:exception`
-  drops the snapshot. Without a snapshot (attached mid callback) both are empty; with a full
-  one (20) `async_pids` is empty, since a new task cannot be told apart.
+  for any other shape (one warning per node), and `async_overflow?/1` whether there are
+  more. At the `:start` of a `handle_event` (of a LiveView or a LiveComponent) both are
+  kept in the process dictionary; its `:stop` callback event stores `async_running` (the
+  pids then), `async_pids` (the ones listed only now) and `async_more` (more than 20 at
+  either end). With more than 20 at `:start`, or without a snapshot (attached mid
+  callback), `async_pids` is empty, since a new task cannot be told apart. The `:start`
+  records nothing and `:exception` drops the snapshot. The `:stop` of `mount`,
+  `handle_params` and a component's `update` stores `async_inflight`, the pids then (for
+  `update` those of the parent socket), so a later event does not take them for its own.
 - Ecto: `telemetry_prefix ++ [:query]` for each repo in `config :phoenix_dev_toolbar, repos: [...]`.
   Measurements: `query_time`, `decode_time`, `queue_time`, `idle_time`, `total_time` (native
   units, any may be missing). Metadata: `repo, query, params, cast_params, source, result,
@@ -182,6 +185,8 @@ attaches host and library events under these same rules and attribution.
   in `PhoenixDevToolbar.LiveViewCompat` and covered by the CI matrix. A `live_temp` shape
   that changes makes `push_event_names/1` return `:unavailable` (logged once per node, shown
   as such in the panel), never raise.
+- `Phoenix.LiveView.Channel.async_pids/1`, private to LiveView, is called at read time
+  only, never by a handler ([ADR 13](./13-report-read-api.md)).
 
 ## Open limits
 
