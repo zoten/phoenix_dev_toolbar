@@ -39,8 +39,8 @@ group that had a failed statement, with the same `begin` origin, or the same ori
 and first SQL (Ecto gives `begin` no stacktrace).
 
 **Locks** (`Locks`, pure): a hand written tokenizer, one pass, so literals, comments
-and quoted identifiers never match; a hostile statement of 16 KB costs under 50 ms (the
-stored SQL is at most 8 KB). Read for repos whose adapter is `Ecto.Adapters.Postgres`
+and quoted identifiers never match. The locks and ids of at most 20 tables of one
+statement are read: a hostile one of 16 KB, twice the stored cap, then costs under 50 ms. Read for repos whose adapter is `Ecto.Adapters.Postgres`
 only: the others keep transactions and times, with `locks: []` and a `locks_note`.
 
 | Kind | Read from | `mode`, `scope` |
@@ -50,7 +50,8 @@ only: the others keep transactions and times, with `locks: []` and a `locks_note
 | Table | `LOCK TABLE ... IN x MODE`, `TRUNCATE` | the mode, `table` |
 | Advisory | `pg_[try_]advisory_*` | `exclusive`/`shared`, `advisory_xact`/`advisory_session` |
 
-`EXPLAIN` without `ANALYZE` locks no row. A lock has its `order`, `tables` (empty when
+`EXPLAIN` locks no row unless `ANALYZE` runs its statement, and then the rows counted are
+the plan's: `unknown`. A lock has its `order`, `tables` (empty when
 unknown), `rows` (the redacted params preview), `row`, `requested_us`, `duration_us`,
 `held_us`, `released_by`, `held_certain` and `result`: `acquired`, `none`, `failed` or
 `unknown`. The row count speaks for the statement's top level: below it (a subquery, a
@@ -60,12 +61,16 @@ the same rows (a stream's fetches) is one lock.
 
 **Release**: Postgres drops a transaction's locks the moment a statement fails. When no
 later statement but the end succeeds (and the end is not a successful `commit`), they
-end at the error (`released_by: error`): in `held_us`, `held_idle` and as holders of
-`waited`. A later success proves a savepoint (Ecto's `mode: :savepoint` shows none):
-they go on. An error that did not come from the database (it may not have reached it)
-ends nothing and sets `held_certain: false`. `ROLLBACK TO SAVEPOINT` releases what was
-taken after that savepoint (`RELEASE` and nesting followed). Session advisory locks
-end only with an unlock.
+read as ended at the error (`released_by: error`): in `held_us` and as holders of
+`waited`. A savepoint the events do not show (Ecto's `mode: :savepoint`) would have kept
+them, so `held_certain` is false unless a later statement failed with 25P02
+(`in_failed_sql_transaction`), and a silence after such an error is a `held_idle` that
+is possible, not certain. A later success proves a savepoint: they go on. An error that
+did not come from the database ends nothing, `held_certain` false. When the last errors
+say the session is over (FATAL, 57P01, 57P05, 25P03, a connection error) or the
+transaction is `lost`, the locks could have gone sooner: `held_certain` false.
+`ROLLBACK TO SAVEPOINT` releases what was taken after that savepoint (`RELEASE` and
+nesting followed). Session advisory locks end only with an unlock.
 
 **Open now**: `open_for_us` is now less the end of `begin`, for an `open` transaction
 whose process is alive. Its `held_us` ends at its last statement. A silence of 100 ms
@@ -83,7 +88,8 @@ was not captured: no id. Only `id` is read: the schema, so the primary key, is n
 Rows are apart too when another ANDed equality on the same `*_id` column has no value in
 common (one `id` in two tenants). Other columns do not count: a version or a status of
 one row changes over time. Tables under different `search_path`s set in the transaction
-(`SET [LOCAL] search_path`) are different tables.
+(`SET [LOCAL] search_path`, `set_config` with a literal) are different tables; after a
+`set_config` with a param the path is unknown and nothing matches another transaction.
 
 Values come from what the database got: the raw params kept for EXPLAIN (a SELECT),
 `where_params` for a write, or the SQL's literal. A UUID written as text equals its 16
@@ -112,7 +118,7 @@ follow Postgres' row and table lock matrices (an `UPDATE` is `FOR NO KEY UPDATE`
 | `deadlock`, `lock_timeout`, `serialization` | the database said so. What it waited for is named only if the message names it: else it may be another lock (foreign key, unique index, trigger) | yes |
 | `lock_outside_transaction` | an explicit row or `xact` lock on a queued query that writes nothing (`UPDATE ... (SELECT ... SKIP LOCKED)` is right as it is) | yes |
 | `session_advisory` | a session advisory lock with no later unlock of that process that may release it | yes for a lock surely got, unless the page lost events; "if it was granted" for a try |
-| `waited` | a lock query of 10 ms or more ended between 1 ms before and 5 ms after another process released the same row (or advisory key, or a `LOCK TABLE`) held in a conflicting mode, got before the query ended, and they overlapped 1 ms or more. A holder that got it during the wait (the next in a queue) counts from then, and the sentence gives both times. The waiter may be a statement outside a transaction | no |
+| `waited` | a lock query ended between 1 ms before and 5 ms after another process released the same row (or advisory key, or a `LOCK TABLE`) held in a conflicting mode, got before the query ended. The wait claimed is at most the time the query ran while the holder had the lock, never the query's own time: 10 ms of it or more, which is also the sorting weight. A holder that got it during the query (the next in a queue) counts from then, and an earlier one that had the row longer is named too (among 64). The waiter may be a statement outside a transaction | no |
 | `held_idle` | locks held through 100 ms or more with no SQL of that process on any repo | yes, unless the page lost events or `held_certain` is false |
 | `opposite_order` | two processes take the same two rows the other way round, or two tables ("tables only: may touch different rows", never when the rows are apart). The second lock must be one that waits. Without ids, two statements on one table with the same params count as one row. No finding under a common earlier lock on the same row, key or table (`LOCK TABLE`) | no |
 

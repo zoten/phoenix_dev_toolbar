@@ -23,8 +23,10 @@ defmodule PhoenixDevToolbar.TransactionsProofTest do
       built =
         build([begin(1, :a, 0), lock(2, :a, 10, 1), failed(3, :a, 20), rollback(4, :a, 300)])
 
-      assert [%{held_us: 10_000, released_by: :error, held_certain: true}] = locks(built)
-      assert built.findings == []
+      assert [%{held_us: 10_000, released_by: :error, held_certain: false}] = locks(built)
+      # Under an unseen savepoint the row would still be held during the silence.
+      assert [%{kind: :held_idle, certain: false, text: text}] = built.findings
+      assert text =~ "an error in a plain statement would have released them"
     end
 
     test "not when a later statement succeeds, or the commit does" do
@@ -256,8 +258,9 @@ defmodule PhoenixDevToolbar.TransactionsProofTest do
       assert [b, c] = build(events) |> of(:waited) |> Enum.sort_by(&hd(&1.seqs))
       assert b.seqs == [5, 2]
       assert c.seqs == [8, 5]
-      assert c.text =~ "Likely waited 222 ms for accounts id = 1"
-      assert c.text =~ "50 ms of it behind transaction #4 (lib/app.ex:2)"
+      assert c.text =~ "query #8 (lib/app.ex:3) took 222 ms, up to 50 ms of it behind"
+      assert c.text =~ "behind transaction #4 (lib/app.ex:2)"
+      assert c.text =~ "The row was held 170 ms by transaction #1 before."
     end
 
     test "not under 10 ms" do
@@ -351,9 +354,9 @@ defmodule PhoenixDevToolbar.TransactionsProofTest do
       assert [%{text: text}] = of(build(events), :waited)
 
       assert text ==
-               "Likely waited 252 ms for accounts id = 1: query #4 (lib/app.ex:13) got its FOR " <>
-                 "UPDATE lock just as transaction #1 (lib/app.ex:11) ended, which had held it " <>
-                 "since query #2."
+               "Likely waited for accounts id = 1: query #4 (lib/app.ex:13) took 252 ms, up to " <>
+                 "251 ms of it behind transaction #1 (lib/app.ex:11), which had held it since " <>
+                 "query #2 and ended as this query did."
     end
   end
 

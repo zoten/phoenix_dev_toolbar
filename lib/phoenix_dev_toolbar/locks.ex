@@ -91,6 +91,8 @@ defmodule PhoenixDevToolbar.Locks do
                   except lock fetch)
   @opaque_words ~w(or select case)
   @write_verbs ~w(insert update delete merge)
+  # The tables read of one statement: a hostile one names thousands.
+  @max_tables 20
 
   @table_modes %{
     "access share" => :access_share,
@@ -207,26 +209,67 @@ defmodule PhoenixDevToolbar.Locks do
     body = String.replace_suffix(sql, @truncated, "")
     tree = body |> tokens() |> tree()
 
-    case plan_only?(tree) do
-      true -> @none
-      false -> parse_tree(tree, sql, tail)
+    case explained(tree) do
+      :plan -> @none
+      # Its rows are the plan's: they say nothing of the locks.
+      {:run, statement} -> parse_tree(statement, sql, tail, fn _ -> {:no, :no} end)
+      :no -> parse_tree(tree, sql, tail, &counting/1)
     end
   end
 
-  # EXPLAIN without ANALYZE plans the statement: no row is locked.
-  defp plan_only?([{:w, "explain"} | rest]),
-    do: not Enum.any?(rest, &(&1 in [{:w, "analyze"}, {:w, "analyse"}, {:g, [{:w, "analyze"}]}]))
+  # EXPLAIN plans its statement, locking no row, unless ANALYZE runs it.
+  defp explained([{:w, "explain"}, {:g, options} | rest]) do
+    case Enum.any?(split(options, :comma), &analyze_on?/1) do
+      true -> {:run, rest}
+      false -> :plan
+    end
+  end
 
-  defp plan_only?(_tree), do: false
+  defp explained([{:w, "explain"}, {:w, analyze} | rest]) when analyze in ["analyze", "analyse"],
+    do: {:run, skip_words(rest, ["verbose"])}
 
-  defp parse_tree(tree, sql, tail) do
+  defp explained([{:w, "explain"} | _rest]), do: :plan
+  defp explained(_tree), do: :no
+
+  defp analyze_on?([{:w, analyze} | value]) when analyze in ["analyze", "analyse"],
+    do: value not in [[{:w, "false"}], [{:w, "off"}], [{:n, "0"}], [{:s, "false"}], [{:s, "off"}]]
+
+  defp analyze_on?(_option), do: false
+
+  defp parse_tree(tree, sql, tail, counting) do
     {locks, unlocks} =
       tree
       |> split(:semi)
-      |> Enum.reduce({[], []}, &statement(&1, &2, counting(&1)))
+      |> Enum.reduce({[], []}, &statement(&1, &2, counting.(&1)))
 
-    locks = locks |> Enum.reverse() |> with_tail(tree, sql, tail)
+    locks = locks |> Enum.reverse() |> with_tail(tree, sql, tail) |> capped()
     %{locks: locks, unlocks: Enum.reverse(unlocks), writes?: writes?(tree)}
+  end
+
+  # The locks of the first tables named; those of the rest are not read.
+  defp capped(locks) do
+    {kept, _tables} =
+      Enum.reduce(locks, {[], MapSet.new()}, fn
+        %{tables: []} = lock, {kept, seen} ->
+          {[lock | kept], seen}
+
+        %{tables: tables} = lock, {kept, seen} ->
+          {tables, seen} = tables |> Enum.reduce({[], seen}, &cap/2)
+
+          case tables do
+            [] -> {kept, seen}
+            _some -> {[%{lock | tables: Enum.reverse(tables)} | kept], seen}
+          end
+      end)
+
+    Enum.reverse(kept)
+  end
+
+  defp cap(table, {tables, seen}) do
+    case MapSet.member?(seen, table) or MapSet.size(seen) < @max_tables do
+      true -> {[table | tables], MapSet.put(seen, table)}
+      false -> {tables, seen}
+    end
   end
 
   # What the row count of this statement proves of its own locks and of those of
@@ -565,6 +608,9 @@ defmodule PhoenixDevToolbar.Locks do
     case seen do
       %{^key => named} ->
         {named, seen}
+
+      _full when map_size(seen) >= @max_tables ->
+        {%{}, seen}
 
       _new ->
         named =

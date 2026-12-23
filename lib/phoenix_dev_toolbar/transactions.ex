@@ -24,6 +24,10 @@ defmodule PhoenixDevToolbar.Transactions do
   # A gap this long with locks held is reported (see Findings).
   @idle_us 100_000
   @no_locks "Locks are read for Postgres repos only."
+  # Only Postgres' own refusal of a later statement proves an aborted transaction.
+  @aborted "(in_failed_sql_transaction)"
+  # How an error says the session is over, taking its locks with it.
+  @session_over ~r/\A(?:FATAL|PANIC) |\((?:admin_shutdown|idle_session_timeout|idle_in_transaction_session_timeout)\)|(?:tcp|ssl) (?:recv|send|connect)|connection (?:is )?(?:closed|not available)|closed the connection/
   # Frames of a process whose query is running now.
   @in_query [Postgrex.Protocol, DBConnection.Holder]
   @cut_marks ["[REDACTED]", "…", "...", "[truncated]"]
@@ -222,7 +226,22 @@ defmodule PhoenixDevToolbar.Transactions do
   @release_sql ~r/\A\s*release(?:\s+savepoint)?\s+"?([\w$]{1,64})"?\s*;?\s*\z/i
   @search_path_sql ~r/\A\s*set\s+(?:local\s+|session\s+)?search_path(?:\s+to\s+|\s*=\s*)([^;]{1,200}?)\s*;?\s*\z/i
 
+  @set_config_sql ~r/set_config\s*\(\s*'search_path'\s*,\s*(?:'([^']{0,200})')?/i
+
   defp setting(sql) when is_binary(sql) and byte_size(sql) <= 300 do
+    set_config(Regex.run(@set_config_sql, sql, capture: :all_but_first)) || statement_setting(sql)
+  end
+
+  defp setting(_sql), do: nil
+
+  # A path given as a param is not read: nothing after it is matched.
+  defp set_config(nil), do: nil
+  defp set_config([path]), do: {:search_path, path_text(path)}
+  defp set_config([]), do: {:search_path, :unknown}
+
+  defp path_text(path), do: path |> String.downcase() |> String.replace(~r/["'\s]/, "")
+
+  defp statement_setting(sql) do
     Enum.find_value(
       [
         savepoint: @savepoint_sql,
@@ -232,14 +251,13 @@ defmodule PhoenixDevToolbar.Transactions do
       ],
       fn {kind, regex} ->
         case Regex.run(regex, sql, capture: :all_but_first) do
+          [value] when kind == :search_path -> {kind, path_text(value)}
           [value] -> {kind, String.downcase(value)}
           nil -> nil
         end
       end
     )
   end
-
-  defp setting(_sql), do: nil
 
   defp build_statement(%Event{data: data} = event, control, parsed) do
     duration = event.duration || 0
@@ -326,7 +344,8 @@ defmodule PhoenixDevToolbar.Transactions do
         path: nil,
         released_by: nil,
         until: nil,
-        held_certain: true
+        held_certain: true,
+        doubt: nil
       }
     end)
   end
@@ -684,18 +703,23 @@ defmodule PhoenixDevToolbar.Transactions do
 
     indexed = Enum.with_index(list)
     {rolled_back, savepoints} = savepoints(indexed)
-    {aborted, certain?} = aborted(indexed, savepoints, ending)
+    {aborted, unreached} = aborted(indexed, savepoints, ending)
     ends = Map.merge(aborted, rolled_back)
+    lost = if session_over?(list, outcome), do: %{held_certain: false, doubt: :session}, else: %{}
+    default = Map.merge(default, unreached)
 
     {statements, _path} =
       Enum.map_reduce(indexed, nil, fn {statement, at}, path ->
-        release = Map.get(ends, at, Map.put(default, :held_certain, certain?))
-        locks = Enum.map(statement.locks, &Map.merge(&1, Map.put(release, :path, path)))
+        release = ends |> Map.get(at, default) |> Map.merge(lost) |> Map.put(:path, path)
+        locks = Enum.map(statement.locks, &Map.merge(&1, release))
         {%{statement | locks: locks}, search_path(statement, path)}
       end)
 
     statements
   end
+
+  defp search_path(%{setting: {:search_path, :unknown}, error: nil, seq: seq}, _path),
+    do: {:unknown, seq}
 
   defp search_path(%{setting: {:search_path, path}, error: nil}, _path), do: path
   defp search_path(_statement, path), do: path
@@ -725,8 +749,12 @@ defmodule PhoenixDevToolbar.Transactions do
   defp rolled_back(ends, indexed, from, to, statement) do
     since = Enum.slice(indexed, (from + 1)..(to - 1)//1)
     failed = Enum.find(since, fn {other, _} -> other.server_error? end)
-    until = if failed, do: elem(failed, 0).at, else: statement.at
-    release = %{released_by: :rollback_to_savepoint, until: until, held_certain: true}
+
+    release =
+      case failed do
+        nil -> %{released_by: :rollback_to_savepoint, until: statement.at}
+        {other, _} -> Map.merge(by_error(other, since), %{released_by: :rollback_to_savepoint})
+      end
 
     Enum.reduce(since, ends, fn {_, at}, ends -> Map.put_new(ends, at, release) end)
   end
@@ -734,7 +762,7 @@ defmodule PhoenixDevToolbar.Transactions do
   # Postgres drops a transaction's locks at once when a statement fails, unless
   # a savepoint took the error: a later success, or a commit, proves one. An
   # error that may not have reached the server proves nothing.
-  defp aborted(_indexed, _savepoints, %{control: :commit, error: nil}), do: {%{}, true}
+  defp aborted(_indexed, _savepoints, %{control: :commit, error: nil}), do: {%{}, %{}}
 
   defp aborted(indexed, savepoints, _ending) do
     failed =
@@ -745,15 +773,43 @@ defmodule PhoenixDevToolbar.Transactions do
       |> Enum.reverse()
 
     case Enum.find(failed, fn {statement, _} -> statement.server_error? end) do
+      nil when failed == [] ->
+        {%{}, %{}}
+
       nil ->
-        {%{}, failed == []}
+        {%{}, %{held_certain: false, doubt: :unreached}}
 
       {statement, _at} ->
         floor = savepoint_floor(savepoints)
-        release = %{released_by: :error, until: statement.at, held_certain: true}
-        ends = for {_, at} <- indexed, at > floor, into: %{}, do: {at, release}
-        {ends, true}
+        release = by_error(statement, failed)
+        {for({_, at} <- indexed, at > floor, into: %{}, do: {at, release}), %{}}
     end
+  end
+
+  # Released at the error, unless a savepoint the events do not show took it.
+  defp by_error(statement, indexed) do
+    proven? =
+      Enum.any?(indexed, fn {later, _} ->
+        later.seq > statement.seq and is_binary(later.error) and
+          String.contains?(later.error, @aborted)
+      end)
+
+    %{
+      released_by: :error,
+      until: statement.at,
+      held_certain: proven?,
+      doubt: if(proven?, do: nil, else: :savepoint)
+    }
+  end
+
+  # The errors the transaction ends on, `commit` and `rollback` included.
+  defp session_over?(_list, :lost), do: true
+
+  defp session_over?(list, _outcome) do
+    list
+    |> Enum.reverse()
+    |> Enum.take_while(&(&1.error != nil))
+    |> Enum.any?(&Regex.match?(@session_over, &1.error))
   end
 
   defp savepoint_floor([{_name, at} | _]), do: at
@@ -761,7 +817,8 @@ defmodule PhoenixDevToolbar.Transactions do
 
   # A session advisory lock ends only with its unlock, errors or not.
   defp release(%{spec: %{scope: :advisory_session}} = lock, unlocks) do
-    lock = %{lock | released_by: nil, until: nil, held_certain: true}
+    lock = %{lock | released_by: nil, until: nil}
+    lock = if lock.doubt == :session, do: lock, else: %{lock | held_certain: true, doubt: nil}
 
     case Enum.find(unlocks, &unlocks?(&1, lock)) do
       {statement, _unlock} -> %{lock | released_by: :unlock, until: statement.at}

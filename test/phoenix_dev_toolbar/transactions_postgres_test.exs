@@ -189,7 +189,7 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
     assert %{path: "/refund", outcome: :commit} = waiting
     assert %{path: "/transfer", outcome: :commit} = holding
     assert waited.text =~ "Likely waited"
-    assert [_, ms] = Regex.run(~r/Likely waited (\d+) ms/, waited.text)
+    assert [_, ms] = Regex.run(~r/up to (\d+) ms of it behind/, waited.text)
     assert String.to_integer(ms) >= 200
 
     assert [%{duration_us: waiting_us}] = waiting.locks
@@ -361,6 +361,13 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
     Enum.filter(Report.lock_conflicts(), &(&1.kind == :waited))
   end
 
+  defp sleeping?(backend) do
+    %{rows: rows} =
+      Repo.query!("SELECT wait_event FROM pg_stat_activity WHERE pid = $1", [backend])
+
+    rows == [["PgSleep"]]
+  end
+
   defp wallet, do: Repo.insert!(%DemoWeb.Wallet{balance: 100})
 
   defp locked(schema, id), do: Repo.get(from(r in schema, lock: "FOR UPDATE"), id)
@@ -507,7 +514,9 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
 
     assert [%{locks: [%{released_by: :error, held_us: held}]}] = Report.transactions(sid)
     assert held < 100_000
-    assert findings(sid, :held_idle) == []
+    # No later statement says the transaction was aborted: possible, not certain.
+    assert [%{certain: false, text: text}] = findings(sid, :held_idle)
+    assert text =~ "an error in a plain statement would have released them"
   end
 
   test "claiming a job with SKIP LOCKED in a write is no finding", %{a: sid} do
@@ -661,23 +670,23 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
     test = self()
     held = holder(a)
 
-    waiter = fn sid ->
+    waiter = fn sid, take ->
       on_page(sid, fn ->
         Repo.transaction(fn ->
           [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
           send(test, {:backend, self(), backend})
-          Bank.lock(1)
+          take.()
           send(test, {:got, self()})
           step(:release)
         end)
       end)
     end
 
-    second = waiter.(b)
+    second = waiter.(b, fn -> Bank.lock(1) end)
     assert_receive {:backend, _, second_backend}, 5_000
     wait_until(fn -> blocked?(second_backend) end, 5_000)
 
-    third = waiter.(c)
+    third = waiter.(c, fn -> Bank.deposit(Repo.get!(DemoWeb.Account, 1), 1) end)
     assert_receive {:backend, _, third_backend}, 5_000
     wait_until(fn -> blocked?(third_backend) end, 5_000)
 
@@ -705,7 +714,7 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
              end)
 
     assert queued.transactions == [hd(Report.transactions(c)).seq, ahead]
-    assert queued.text =~ "got the lock during the wait"
+    assert queued.text =~ "got the lock during that time"
     print("queue", "lock_conflicts", %{})
   end
 
@@ -750,5 +759,233 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
     hold(150)
     assert findings(sid, :held_idle) == []
     Task.await(task, 15_000)
+  end
+
+  test "an error under an unseen savepoint: the release is possible, not certain", %{a: sid} do
+    test = self()
+
+    task =
+      on_page(sid, fn ->
+        Repo.transaction(fn ->
+          Repo.update_all(account(1), inc: [balance: 1])
+
+          {:error, _} =
+            Repo.query("INSERT INTO txn_owners VALUES (1, 'x')", [], mode: :savepoint)
+
+          send(test, :failed)
+          step(:release)
+          Repo.rollback(:done)
+        end)
+      end)
+
+    assert_receive :failed, 5_000
+    refute free?(1)
+    hold(150)
+
+    assert [%{locks: [%{released_by: :error, held_certain: false}]}] = Report.transactions(sid)
+    assert [%{certain: false, text: text}] = findings(sid, :held_idle)
+    assert text =~ "an error in a plain statement would have released them"
+    print("savepoint", "lock_conflicts", %{})
+    release(task)
+  end
+
+  test "a later 25P02 proves the abort", %{a: sid} do
+    run(sid, fn ->
+      Repo.transaction(fn ->
+        Bank.lock(1)
+        {:error, _} = Repo.query("SELECT 1/0")
+        {:error, _} = Repo.query("SELECT 1")
+      end)
+    end)
+
+    assert [%{locks: [%{released_by: :error, held_certain: true}]}] = Report.transactions(sid)
+  end
+
+  test "a wait is the time behind the holder, not the statement's", %{a: a, b: b} do
+    Repo.query!("""
+    CREATE FUNCTION txn_slow() RETURNS trigger LANGUAGE plpgsql AS
+    'BEGIN PERFORM pg_sleep(0.4); RETURN NULL; END'
+    """)
+
+    Repo.query!("CREATE TABLE txn_slowed (id int PRIMARY KEY, n int)")
+    Repo.query!("INSERT INTO txn_slowed VALUES (1, 0)")
+
+    Repo.query!(
+      "CREATE TRIGGER slow BEFORE UPDATE ON txn_slowed FOR EACH STATEMENT EXECUTE FUNCTION txn_slow()"
+    )
+
+    test = self()
+
+    # The statement sleeps first; the row is taken while it does.
+    waiter =
+      on_page(b, fn ->
+        Repo.transaction(fn ->
+          [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
+          send(test, {:backend, backend})
+          Repo.query!("UPDATE txn_slowed SET n = 1 WHERE id = 1")
+        end)
+      end)
+
+    assert_receive {:backend, backend}, 5_000
+    wait_until(fn -> sleeping?(backend) end, 5_000)
+    hold(300)
+
+    holder =
+      on_page(a, fn ->
+        Repo.transaction(fn ->
+          Repo.query!("SELECT n FROM txn_slowed WHERE id = 1 FOR UPDATE")
+          send(test, :held)
+          step(:release)
+        end)
+      end)
+
+    assert_receive :held, 5_000
+    wait_until(fn -> blocked?(backend) end, 5_000)
+    hold(30)
+    release(holder)
+    Task.await(waiter, 15_000)
+
+    assert [%{text: text}] = Enum.filter(Report.lock_conflicts(), &(&1.kind == :waited))
+    assert [_, took, behind] = Regex.run(~r/took (\d+) ms, up to (\d+) ms of it behind/, text)
+    assert String.to_integer(took) >= 400
+    assert String.to_integer(behind) < 250
+    print("trigger", "lock_conflicts", %{})
+  end
+
+  test "a session the server ended: the silence before is not certain", %{a: sid} do
+    test = self()
+
+    task =
+      on_page(sid, fn ->
+        try do
+          Repo.transaction(fn ->
+            [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
+            Bank.lock(1)
+            send(test, {:backend, backend})
+            step(:go)
+            Repo.query!("SELECT 1")
+          end)
+        rescue
+          error -> error
+        end
+      end)
+
+    assert_receive {:backend, backend}, 5_000
+    Repo.query!("SELECT pg_terminate_backend($1)", [backend])
+    hold(150)
+    assert free?(1)
+    send(task.pid, :go)
+    Task.await(task, 15_000)
+
+    assert [%{locks: [%{held_certain: false}]}] = Report.transactions(sid)
+    assert [%{certain: false, text: text}] = findings(sid, :held_idle)
+    assert text =~ "the session ended or the connection failed"
+    print("terminated", "lock_conflicts", %{})
+  end
+
+  test "set_config of search_path, by literal or by param", %{a: a, b: b} do
+    crossed = fn one, other ->
+      for {sid, set, ids} <- [{a, one, [1, 2]}, {b, other, [2, 1]}] do
+        run(sid, fn ->
+          Repo.transaction(fn ->
+            set.()
+            Enum.each(ids, &Bank.lock/1)
+          end)
+        end)
+      end
+
+      Report.lock_conflicts()
+    end
+
+    [[path]] = Repo.query!("SHOW search_path").rows
+
+    literal = fn ->
+      Repo.query!("SELECT set_config('search_path', '#{path}', true)")
+    end
+
+    param = fn -> Repo.query!("SELECT set_config('search_path', $1, true)", [path]) end
+
+    assert [%{kind: :opposite_order}] = crossed.(literal, literal)
+    Store.reset()
+    a = page("/transfer")
+    b = page("/refund")
+
+    for {sid, ids} <- [{a, [1, 2]}, {b, [2, 1]}] do
+      run(sid, fn ->
+        Repo.transaction(fn ->
+          param.()
+          Enum.each(ids, &Bank.lock/1)
+        end)
+      end)
+    end
+
+    assert Report.lock_conflicts() == []
+  end
+
+  test "EXPLAIN ANALYZE of a write runs it: its locks are read", %{a: sid} do
+    run(sid, fn ->
+      Repo.transaction(fn ->
+        Repo.query!("EXPLAIN (ANALYZE, BUFFERS) UPDATE txn_accounts SET balance = 0 WHERE id = 1")
+        Repo.query!("EXPLAIN ANALYZE SELECT 1 FROM txn_accounts WHERE id = 2 FOR UPDATE")
+        Repo.query!("EXPLAIN (ANALYZE off) UPDATE txn_accounts SET balance = 0 WHERE id = 1")
+      end)
+    end)
+
+    assert [%{locks: locks}] = Report.transactions(sid)
+
+    assert Enum.map(locks, &{&1.mode, &1.row, &1.result}) == [
+             {:write, "id = 1", :unknown},
+             {:for_update, "id = 2", :unknown}
+           ]
+  end
+
+  test "a queue names the one that held the row longest", %{a: a, b: b} do
+    c = page("/third")
+    test = self()
+    held = holder(a)
+
+    waiter = fn sid, take ->
+      on_page(sid, fn ->
+        Repo.transaction(fn ->
+          [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
+          send(test, {:backend, self(), backend})
+          take.()
+          send(test, {:got, self()})
+          step(:release)
+        end)
+      end)
+    end
+
+    second = waiter.(b, fn -> Bank.lock(1) end)
+    assert_receive {:backend, _, second_backend}, 5_000
+    wait_until(fn -> blocked?(second_backend) end, 5_000)
+    third = waiter.(c, fn -> Bank.deposit(Repo.get!(DemoWeb.Account, 1), 1) end)
+    assert_receive {:backend, _, third_backend}, 5_000
+    wait_until(fn -> blocked?(third_backend) end, 5_000)
+
+    hold(300)
+    release(held)
+    assert_receive {:got, _}, 5_000
+    hold(30)
+    release(second)
+    assert_receive {:got, _}, 5_000
+    release(third)
+
+    assert [%{seq: longest}] = Report.transactions(a)
+    assert [%{seq: last}] = Report.transactions(b)
+    assert [%{seq: mine}] = Report.transactions(c)
+
+    assert [%{text: text}] =
+             Enum.filter(Report.lock_conflicts(), fn finding ->
+               finding.kind == :waited and hd(finding.transactions) == mine
+             end)
+
+    assert text =~ "behind transaction ##{last}"
+
+    assert [_, ms] =
+             Regex.run(~r/The row was held (\d+) ms by transaction ##{longest} before/, text)
+
+    assert String.to_integer(ms) >= 300
+    print("longest", "lock_conflicts", %{})
   end
 end

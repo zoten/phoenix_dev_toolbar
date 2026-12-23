@@ -244,4 +244,22 @@ defmodule PhoenixDevToolbar.LocksTest do
       end
     end
   end
+
+  test "EXPLAIN that runs, and at most 20 tables of a statement" do
+    modes = fn sql -> Enum.map(Locks.parse(sql).locks, & &1.mode) end
+
+    assert modes.("EXPLAIN (ANALYZE) DELETE FROM a WHERE id = 1") == [:write]
+    assert modes.("EXPLAIN (ANALYZE true, VERBOSE) SELECT 1 FROM a FOR UPDATE") == [:for_update]
+    assert modes.("EXPLAIN ANALYZE VERBOSE UPDATE a SET x = 1") == [:write]
+    assert modes.("EXPLAIN (ANALYZE false) UPDATE a SET x = 1") == []
+    assert modes.("EXPLAIN (ANALYZE off, BUFFERS) UPDATE a SET x = 1") == []
+    assert modes.("EXPLAIN (VERBOSE) UPDATE a SET x = 1") == []
+
+    names = Enum.map_join(1..50, ", ", &"t#{&1}")
+    assert [%{tables: tables}] = Locks.parse("LOCK TABLE " <> names).locks
+    assert length(tables) == 20
+
+    writes = Enum.map_join(1..50, " ", &"() update t#{&1}")
+    assert length(Locks.parse(writes).locks) == 20
+  end
 end

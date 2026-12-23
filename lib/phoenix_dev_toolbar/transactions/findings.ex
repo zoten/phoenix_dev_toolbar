@@ -16,7 +16,9 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
   @wait_before_us 1_000
   @wait_after_us 5_000
   @wait_overlap_us 1_000
-  # A shorter wait is noise.
+  # The earlier holders looked through for the longest of a queue.
+  @queue 64
+  # Less time behind a holder is noise.
   @wait_us 10_000
   # The distinct resources of one transaction compared for opposite order: the
   # pair search costs at most 120 pairs per transaction, never transactions².
@@ -355,6 +357,7 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
 
   defp held_idle(txn, first, gap, held, complete?) do
     proven? = Enum.all?(held, & &1.held_certain)
+    doubts = held |> Enum.map(& &1.doubt) |> Enum.uniq()
     so_far? = Map.get(gap, :so_far, false)
 
     occurrence(
@@ -367,7 +370,7 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
           "#{lock_list(held)}, after query ##{gap.after_seq}#{at(first.origin)} in " <>
           "transaction ##{txn.seq}#{if so_far?, do: ", still open"}." <>
           doubt(complete?, "queries of the silence") <>
-          unproven(proven?) <>
+          Enum.map_join(doubts, &unproven/1) <>
           times(count) <> " Move slow work outside the transaction."
       end,
       certain: complete? and proven?,
@@ -377,14 +380,28 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
 
   # Taken before the silence and not released before it.
   defp held_during?(%{result: :acquired, seq: seq} = lock, gap),
-    do: seq <= gap.after_seq and (lock.until == nil or lock.until > gap.at)
+    do: seq <= gap.after_seq and (lock.until == nil or lock.until > gap.at or kept?(lock))
 
   defp held_during?(_lock, _gap), do: false
 
-  defp unproven(true), do: ""
+  # Released by an error, unless a savepoint took it: possibly still held.
+  defp kept?(%{released_by: :error, doubt: :savepoint}), do: true
+  defp kept?(_lock), do: false
 
-  defp unproven(false),
+  defp unproven(nil), do: ""
+
+  defp unproven(:savepoint),
+    do:
+      " Likely only: an error in a plain statement would have released them (a savepoint, " <>
+        "such as Ecto's mode: :savepoint, keeps them)."
+
+  defp unproven(:unreached),
     do: " Likely only: an error that may not have reached the database could have ended them."
+
+  defp unproven(:session),
+    do:
+      " Likely only: the session ended or the connection failed, so they could have been " <>
+        "released sooner."
 
   defp doubt(true, _missing), do: ""
 
@@ -462,9 +479,10 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
   end
 
   defp waited({statement, side, lock}, holders) do
+    keys = waiter_keys(lock, statement.repo)
+
     candidates =
-      lock
-      |> waiter_keys(statement.repo)
+      keys
       |> Enum.flat_map(fn resource ->
         case holders do
           %{^resource => tree} -> ends_near(tree, statement.at)
@@ -481,7 +499,13 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
         {txn, held} =
           Enum.min_by(candidates, fn {_txn, held} -> abs(statement.at - held.until) end)
 
-        [wait(statement, side, lock, txn, held)]
+        longest = longest(keys, holders, statement, lock, {txn, held})
+        behind_us = max(behind(held, statement), longest_us(longest, statement))
+
+        case behind_us >= @wait_us do
+          true -> [wait(statement, side, lock, {txn, held}, longest, behind_us)]
+          false -> []
+        end
     end
   end
 
@@ -498,43 +522,77 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
   # The holder may have got the lock during the wait, the next in a queue: what
   # was waited for it counts from then.
   defp held_up?({txn, held}, statement, lock) do
-    txn.pid != statement.pid and statement.at - statement.started >= @wait_us and
-      held.at <= statement.at and
-      held.until - max(statement.started, held.at) >= @wait_overlap_us and
+    txn.pid != statement.pid and held.at <= statement.at and
+      behind(held, statement) >= @wait_overlap_us and
       Locks.conflict?(held.spec, lock.spec) and not other_rows?(held, lock)
   end
 
-  defp wait(statement, side, lock, txn, held) do
-    waited_us = statement.at - statement.started
+  # The time the statement ran while the holder had the lock: the most it can
+  # have waited for it. The rest of its time may be its own.
+  defp behind(held, statement),
+    do: min(held.until, statement.at) - max(statement.started, held.at)
 
+  # In a queue, the one that had the row longest during the wait, when it is
+  # not the last: `{txn, lock}` or nil.
+  defp longest(keys, holders, statement, lock, {txn, held}) do
+    earlier =
+      for resource <- keys,
+          held.at > statement.started,
+          %{^resource => tree} <- [holders],
+          iterator = :gb_trees.iterator_from({statement.started, 0, 0}, tree),
+          {other, earlier} <- take_until(:gb_trees.next(iterator), held.until, @queue),
+          other.seq != txn.seq,
+          held_up?({other, earlier}, statement, lock),
+          behind(earlier, statement) > behind(held, statement),
+          do: {other, earlier}
+
+    Enum.max_by(earlier, fn {_, found} -> behind(found, statement) end, fn -> nil end)
+  end
+
+  defp take_until({{ended, _, _}, value, iterator}, last, left) when ended <= last and left > 0,
+    do: [value | take_until(:gb_trees.next(iterator), last, left - 1)]
+
+  defp take_until(_past, _last, _left), do: []
+
+  defp longest_us(nil, _statement), do: 0
+  defp longest_us({_txn, held}, statement), do: behind(held, statement)
+
+  defp wait(statement, side, lock, {txn, held}, longest, behind_us) do
     occurrence(
       :waited,
       {statement.origin, held.origin, tables([lock, held])},
       [side, {:txn, txn.seq, held.seq}],
       [statement.seq, held.seq],
-      fn count -> waited_sentence(statement, lock, txn, held, waited_us) <> times(count) end,
+      fn count ->
+        waited_sentence(statement, lock, txn, held) <>
+          before(longest, statement) <> times(count)
+      end,
       certain: false,
-      weight: waited_us
+      weight: behind_us
     )
   end
 
-  defp waited_sentence(statement, lock, txn, held, waited_us) do
-    head = "Likely waited #{ms(waited_us)} for #{target(lock)}"
-    waiter = "#{query(statement)} #{got(lock)}"
+  defp waited_sentence(statement, lock, txn, held) do
+    head =
+      "Likely waited for #{target(lock)}: #{query(statement)} took " <>
+        "#{ms(statement.at - statement.started)}, up to #{ms(behind(held, statement))} of it " <>
+        "behind #{transaction(txn.seq, held)}, which "
 
     case held.at > statement.started do
       false ->
-        "#{head}: #{waiter} just as #{transaction(txn.seq, held)} #{let_go(held)}, which " <>
-          "had held #{as_held(held, lock)} since query ##{held.seq}."
+        head <>
+          "had held #{as_held(held, lock)} since query ##{held.seq} and #{let_go(held)} " <>
+          "as this query did."
 
       true ->
-        "#{head}, #{ms(held.until - held.at)} of it behind #{transaction(txn.seq, held)}, " <>
-          "which got the lock during the wait: #{waiter} just as that one #{let_go(held)}."
+        head <> "got the lock during that time and #{let_go(held)} as this query did."
     end
   end
 
-  defp got(%{result: :acquired, spec: spec}), do: "got its #{lock_name(spec)}"
-  defp got(_lock), do: "finished"
+  defp before(nil, _statement), do: ""
+
+  defp before({txn, held}, statement),
+    do: " The row was held #{ms(behind(held, statement))} by transaction ##{txn.seq} before."
 
   defp let_go(%{released_by: :transaction_end}), do: "ended"
   defp let_go(%{released_by: :error}), do: "failed"
@@ -816,14 +874,6 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
 
   defp target(%{spec: %{scope: :table}} = lock), do: "table #{table_text(lock.spec.tables)}"
   defp target(lock), do: table_text(lock.spec.tables) <> which(lock)
-
-  # The kind of lock alone: `FOR UPDATE lock`, `write lock (UPDATE)`.
-  defp lock_name(%{scope: scope} = spec) when scope in [:advisory_xact, :advisory_session],
-    do: "#{spec.mode} advisory lock"
-
-  defp lock_name(%{scope: :table} = spec), do: "#{words(spec.mode)} table lock"
-  defp lock_name(%{mode: :write} = spec), do: "write lock (#{verb(spec.write)})"
-  defp lock_name(spec), do: "#{words(spec.mode)} lock"
 
   # A lock in words: `FOR UPDATE on accounts`, `write lock on users`.
   defp describe(%{spec: spec} = lock), do: describe_spec(spec, lock)

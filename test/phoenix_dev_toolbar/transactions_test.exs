@@ -330,9 +330,9 @@ defmodule PhoenixDevToolbar.TransactionsTest do
                build(holder() ++ waiter(200.5)).findings
 
       assert finding.text =~
-               "Likely waited 181 ms for users id = 1: query #4 (lib/app.ex:2) got its FOR UPDATE lock"
+               "Likely waited for users id = 1: query #4 (lib/app.ex:2) took 181 ms, up to 180 ms of it behind"
 
-      assert finding.text =~ "transaction #1 (lib/app.ex:1) ended"
+      assert finding.text =~ "since query #2 and ended as this query did."
       assert finding.seqs == [4, 2]
       assert finding.transactions == [3, 1]
     end

@@ -149,7 +149,9 @@ defmodule PhoenixDevToolbar.TransactionsRowsTest do
     assert [%{kind: :waited, text: text}] =
              Enum.filter(findings(holder ++ waiter), &(&1.kind == :waited))
 
-    assert text =~ "waited 250 ms for accounts id = 1: query #3 got its write lock (UPDATE)"
+    assert text =~
+             "Likely waited for accounts id = 1: query #3 took 250 ms, up to 249 ms of it behind"
+
     assert text =~ "had held a FOR UPDATE lock on accounts id = 1"
 
     other = [query(3, :b, 301, @update, took: 250, queued: true, where: [{3, 2}])]

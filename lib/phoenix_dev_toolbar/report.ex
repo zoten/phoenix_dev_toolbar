@@ -492,8 +492,10 @@ defmodule PhoenixDevToolbar.Report do
   `released_by` is what ended it: `:transaction_end`, `:error` (Postgres drops a
   transaction's locks at once when a statement fails, unless a savepoint took the
   error), `:rollback_to_savepoint`, `:unlock` (advisory session locks), nil while
-  it is held or unknown. `held_certain: false` says an error that may not have
-  reached the database could have ended it sooner.
+  it is held or unknown. `held_certain: false` says the events do not prove when it
+  ended: released by an error with no later `in_failed_sql_transaction`, so a
+  savepoint the events do not show may have kept it; an error that may not have
+  reached the database; or a session that ended or a connection that failed.
 
   `requested_us` is when the query was sent, from the end of `begin`;
   `duration_us` its whole time, any wait included; `held_us` from the end of the
