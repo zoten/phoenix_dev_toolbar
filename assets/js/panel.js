@@ -13,6 +13,7 @@ import {countWrapped} from "./summary.mjs"
 import {THEMES, parseLayout} from "./layout.mjs"
 import {label, parseShortcut, triggered} from "./shortcut.mjs"
 import {reveal} from "./reveal.mjs"
+import {rove} from "./rove.mjs"
 
 const {Socket} = window.Phoenix
 const {LiveSocket} = window.LiveView
@@ -247,6 +248,8 @@ window.addEventListener("message", (event) => {
 })
 
 document.addEventListener("visibilitychange", pushVisibility)
+
+rove(document)
 
 // Opened in a browser tab of its own (ADR 14), not in the loader's iframe: no
 // loader sends pdt:state, so the panel is open at the bottom dock, and CSS

@@ -396,6 +396,221 @@ defmodule PhoenixDevToolbar.EctoTransactionsPanelTest do
     assert has_element?(panel, "[data-pdt-kind=opposite_order]", "figure of finding 1")
   end
 
+  # a holds 1 and asks 2 (the victim, its query failing from 10 to 1000 ms
+  # after `at`), b holds 2 and asks 1.
+  defp deadlock(at) do
+    [
+      begin(1, :a, at),
+      query(2, :a, at + 1, for_update("accounts"), params: [1]),
+      begin(3, :b, at + 2),
+      query(4, :b, at + 3, for_update("accounts"), params: [2]),
+      query(5, :a, at + 1000, for_update("accounts"),
+        params: [2],
+        took: 990,
+        result: error("40P01", "deadlock_detected")
+      ),
+      rollback(6, :a, at + 1001),
+      query(7, :b, at + 1002, for_update("accounts"), params: [1], took: 980),
+      commit(8, :b, at + 1003)
+    ]
+  end
+
+  defp figure_sides(panel, n),
+    do: values(panel, "#pdt-figure-#{n} [data-pdt-figure-txn]", "data-pdt-figure-txn")
+
+  test "the other side of a deadlock ran while the victim waited, not earlier",
+       %{page: page} do
+    store(page, transfer(:e, 2, 1, 0) ++ deadlock(5_000))
+    [e, _, _, _, a, _, b | _] = seqs(page)
+    panel = transactions_view(page)
+
+    assert has_element?(panel, "#pdt-lock-finding-1[data-pdt-kind=deadlock]")
+    assert figure_sides(panel, 1) == Enum.map([a, b], &to_string/1)
+    assert has_element?(panel, "#pdt-figure-1", "##{b} is likely the other side")
+    refute has_element?(panel, "#pdt-figure-1", "##{e}")
+  end
+
+  test "no captured transaction can be the other side: the victim alone", %{page: page} do
+    store(page, [
+      begin(1, :a, 0),
+      query(2, :a, 1, for_update("accounts"), params: [1]),
+      query(3, :a, 1000, for_update("accounts"),
+        params: [2],
+        took: 990,
+        result: error("40P01", "deadlock_detected")
+      ),
+      rollback(4, :a, 1001)
+    ])
+
+    [a | _] = seqs(page)
+    panel = transactions_view(page)
+
+    assert figure_sides(panel, 1) == [to_string(a)]
+    assert has_element?(panel, "#pdt-figure-1", "the other side was not captured")
+  end
+
+  test "more than one candidate: one of them", %{page: page} do
+    share = for_update("accounts") <> " FOR SHARE"
+
+    [first, second, third, _b_lock, asks, rolled, _b_asks, done] = deadlock(0)
+
+    store(page, [
+      first,
+      begin(9, :c, 1),
+      query(10, :c, 1.5, share, params: [2]),
+      commit(11, :c, 500),
+      second,
+      third,
+      query(4, :b, 3, share, params: [2]),
+      asks,
+      rolled,
+      query(7, :b, 1002, share, params: [1], took: 980),
+      done
+    ])
+
+    panel = transactions_view(page)
+
+    assert length(figure_sides(panel, 1)) == 3
+    assert has_element?(panel, "#pdt-figure-1", "one of")
+  end
+
+  test "a wait outside a transaction: the pool wait is not lock wait", %{page: page} do
+    store(page, [
+      begin(1, :holder, 0),
+      query(2, :holder, 2, for_update("accounts"), params: [1]),
+      commit(3, :holder, 200),
+      query(4, :waiter, 201, for_update("accounts"), params: [1], took: 190, queue: 100)
+    ])
+
+    [_, _, _, waited] = seqs(page)
+    panel = transactions_view(page)
+
+    assert has_element?(panel, "#pdt-figure-1-#{waited}-lock-1", "query 90.0 ms")
+    # Asked at 111 ms of the 201 drawn, not at 11.
+    assert position(panel, "#pdt-figure-1-#{waited}-lock-1 [data-pdt-bar=asking]")["--l"] > 50
+  end
+
+  test "rows that cannot be compared get no letter", %{page: page} do
+    hidden = [preview: "[REDACTED]", explain: {:no, :redacted}]
+
+    crossing = fn who, one, two, at ->
+      [
+        begin(1, who, at),
+        query(2, who, at + 3, for_update(one), hidden),
+        query(3, who, at + 11, for_update(two), hidden),
+        commit(4, who, at + 20)
+      ]
+    end
+
+    store(page, crossing.(:a, "accounts", "orders", 0) ++ crossing.(:b, "orders", "accounts", 5))
+    panel = transactions_view(page)
+
+    assert has_element?(panel, "#pdt-figure-1 [data-pdt-figure-lock]")
+    refute has_element?(panel, "#pdt-figure-1 [data-pdt-letter]")
+  end
+
+  test "each asked-at time says which axis it is on", %{page: page} do
+    store(page, transfer(:a, 1, 2, 0) ++ transfer(:b, 2, 1, 5))
+    [a, _, _, _, b | _] = seqs(page)
+    panel = transactions_view(page)
+
+    assert has_element?(panel, "#pdt-figure-1-#{b}-lock-1", "asked at 6.00 ms on this axis")
+    assert has_element?(panel, lane(b, 1), "asked at 1.00 ms after its begin")
+    assert has_element?(panel, "#pdt-figure-1-#{a}-lock-1", "on this axis")
+  end
+
+  test "figures of the first two findings open, the others behind a button", %{page: page} do
+    store(
+      page,
+      transfer(:a, 1, 2, 0) ++
+        transfer(:b, 2, 1, 5) ++
+        transfer(:c, 3, 4, 100, "orders") ++
+        transfer(:d, 4, 3, 105, "orders") ++
+        transfer(:e, 5, 6, 200, "items") ++
+        transfer(:f, 6, 5, 205, "items")
+    )
+
+    panel = transactions_view(page)
+    figures = fn -> length(values(panel, ".pdt-figure", "id")) end
+
+    assert figures.() == 2
+    assert has_element?(panel, "#pdt-figure-toggle-3[aria-expanded=false]", "show the two")
+
+    panel |> element("#pdt-figure-toggle-3") |> render_click()
+    assert has_element?(panel, "#pdt-figure-3")
+    assert has_element?(panel, "#pdt-figure-toggle-3[aria-expanded=true]", "hide the two")
+
+    panel |> element("#pdt-figure-toggle-3") |> render_click()
+    assert figures.() == 2
+  end
+
+  test "lanes are one tab stop each, arrows move inside", %{page: page} do
+    store(page, transfer(:a, 1, 2, 0))
+    [begin | _] = seqs(page)
+    panel = transactions_view(page)
+    card = card(begin)
+
+    assert values(panel, card <> " .pdt-sql-lane [data-pdt-rove-item]", "tabindex") == [
+             "0",
+             "-1",
+             "-1"
+           ]
+
+    assert values(panel, card <> " [data-pdt-row=lock]", "tabindex") == ["0", "-1"]
+    assert has_element?(panel, card <> " [data-pdt-rove] > [data-pdt-row=lock]")
+  end
+
+  test "the legend says what each bar is", %{page: page} do
+    store(page, transfer(:a, 1, 2, 0))
+    panel = transactions_view(page)
+
+    assert has_element?(panel, "#pdt-txn-legend", "asking (query running, may include waiting)")
+    assert has_element?(panel, "#pdt-txn-legend", "held by a write (UPDATE, DELETE, upsert)")
+  end
+
+  test "bars too short to tell apart: says so", %{page: page} do
+    store(page, [
+      begin(1, :a, 0),
+      query(2, :a, 1, "SELECT 1", took: 0.01),
+      query(3, :a, 1.02, "SELECT 1", took: 0.01),
+      commit(4, :a, 900)
+    ])
+
+    panel = transactions_view(page)
+
+    assert has_element?(panel, ".pdt-card", "too short to show at this scale")
+  end
+
+  test "no lock read: not 'nothing wrong'", %{page: page} do
+    store(page, [begin(1, :a, 0), query(2, :a, 1, "SELECT 1"), commit(3, :a, 2)])
+    panel = transactions_view(page)
+
+    assert has_element?(panel, "#pdt-lock-findings-none", "No locks read on this page.")
+    refute has_element?(panel, "#pdt-lock-findings-none", "Nothing found wrong")
+  end
+
+  test "Check other pages does not repeat what only this page has", %{page: page} do
+    store(page, transfer(:a, 1, 2, 0) ++ transfer(:b, 2, 1, 5))
+    panel = transactions_view(page)
+
+    panel |> element("#pdt-conflicts-check") |> render_click()
+    render_async(panel)
+
+    refute has_element?(panel, "#pdt-conflicts-list")
+    assert has_element?(panel, "#pdt-conflicts", "none involves another page")
+  end
+
+  test "back on Queries the view is dropped, the warn mark stays", %{page: page} do
+    store(page, transfer(:a, 1, 2, 0) ++ transfer(:b, 2, 1, 5))
+    panel = transactions_view(page)
+
+    panel |> element("#pdt-ecto-tab-queries") |> render_click()
+
+    assert has_element?(panel, "#pdt-txn-tab-warn")
+    assert has_element?(panel, "#pdt-txn-tab-count", "2")
+    refute has_element?(panel, "#pdt-txn-cards")
+  end
+
   test "a lane and a statement go to their query row, a row back to its transaction",
        %{page: page} do
     store(page, transfer(:a, 1, 2, 0))

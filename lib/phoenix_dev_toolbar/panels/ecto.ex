@@ -381,6 +381,19 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
     end
   end
 
+  # Only a figure of the view: the set holds no more than the findings shown.
+  def handle_event("txn_figure", %{"key" => key}, %{assigns: %{txn_view: %{} = view}} = socket) do
+    case Enum.any?(view.findings, &match?(%{figure_toggle: %{key: ^key}}, &1)) do
+      true ->
+        toggled = socket.assigns.txn_figures
+        toggled = toggle(toggled, key, MapSet.member?(toggled, key))
+        {:noreply, socket |> assign(:txn_figures, toggled) |> refresh()}
+
+      false ->
+        {:noreply, socket}
+    end
+  end
+
   def handle_event("goto_txn", %{"seq" => seq}, socket) when is_binary(seq) do
     case Integer.parse(seq) do
       {seq, ""} -> {:noreply, goto_txn(socket, seq)}
@@ -416,7 +429,8 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
 
   # Stale or malformed: a button of a view that is gone.
   def handle_event(event, _params, socket)
-      when event in ~w(ecto_tab txn_sort txn_locks_only txn_lanes goto_txn goto_query show_hidden),
+      when event in ~w(ecto_tab txn_sort txn_locks_only txn_lanes txn_figure goto_txn goto_query
+                        show_hidden),
       do: {:noreply, socket}
 
   # Clear is an event in the Store (ADR 08): the Ecto summary (the badge) and
@@ -507,6 +521,8 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
         txn_sort: :newest,
         txn_locks_only: nil,
         txn_open: MapSet.new(),
+        txn_figures: MapSet.new(),
+        txn_warn?: false,
         txn_pinned: nil,
         txn_read_at: nil,
         conflicts: nil,
@@ -516,12 +532,16 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
 
   # A page shown in this tab is read once, for the sub-tab's warn mark.
   defp read_on_reset(socket, []), do: socket
-  defp read_on_reset(socket, _events), do: refresh(socket)
+  defp read_on_reset(socket, _events), do: socket |> refresh() |> drop_hidden_view()
 
   defp show_tab(socket, "transactions"),
     do: socket |> assign(ecto_tab: "transactions", notice: nil) |> refresh()
 
-  defp show_tab(socket, tab), do: assign(socket, :ecto_tab, tab)
+  defp show_tab(socket, tab), do: socket |> assign(:ecto_tab, tab) |> drop_hidden_view()
+
+  # A view not shown is not kept: only its warn mark.
+  defp drop_hidden_view(%{assigns: %{ecto_tab: "transactions"}} = socket), do: socket
+  defp drop_hidden_view(socket), do: assign(socket, :txn_view, nil)
 
   # New queries re-read a shown view, at most every @txn_refresh_ms; a
   # throttled read is scheduled, so the last query is never missed.
@@ -569,19 +589,25 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
         sort: socket.assigns.txn_sort,
         locks_only: socket.assigns.txn_locks_only,
         open: socket.assigns.txn_open,
+        figures: socket.assigns.txn_figures,
         pinned: socket.assigns.txn_pinned,
         loose: &loose(socket, &1)
       )
 
-    assign(socket, txn_view: view, txn_read_at: System.monotonic_time(:millisecond))
+    assign(socket,
+      txn_view: view,
+      txn_warn?: view.findings != [],
+      txn_read_at: System.monotonic_time(:millisecond)
+    )
   end
 
   # A statement outside any transaction, drawn as the other side of a wait: its
   # lock ends with it.
   defp loose(socket, seq) do
-    with %{duration: duration} = event <- find(socket, seq),
+    with %{} = event <- find(socket, seq),
          %{lock: %{spec: spec} = lock} <- Transactions.index([event])[seq] do
-      duration = duration || 0
+      # Waiting for a pool connection is not waiting for the lock.
+      duration = max((event.duration || 0) - queue_time(event.data), 0)
 
       %{
         seq: seq,
@@ -617,6 +643,9 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
     end
   end
 
+  defp queue_time(%{times: %{queue_time: queue}}) when is_integer(queue), do: queue
+  defp queue_time(_data), do: 0
+
   defp card?(%{assigns: %{txn_view: %{cards: cards}}}, seq),
     do: Enum.any?(cards, &(&1.seq == seq))
 
@@ -635,7 +664,7 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
   end
 
   defp goto_query(socket, seq) do
-    socket = assign(socket, ecto_tab: "queries", notice: nil)
+    socket = socket |> assign(ecto_tab: "queries", notice: nil) |> drop_hidden_view()
 
     case {shown?(socket, seq), find(socket, seq)} do
       {true, %{} = event} -> socket |> target(event) |> reveal_query(seq)
@@ -666,7 +695,9 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
 
   # Runs in the task: only the bounded result reaches the panel.
   defp read_conflicts(read, sids) do
-    found = read.(limit: nil)
+    all = read.(limit: nil)
+    # What only this page has is already listed above.
+    found = Enum.filter(all, fn conflict -> Enum.any?(conflict.sides, &(&1.sid not in sids)) end)
     mine? = fn conflict -> Enum.any?(conflict.sides, &(&1.sid in sids)) end
     {mine, others} = Enum.split_with(found, mine?)
     {_date, {hour, minute, second}} = :calendar.local_time()
@@ -678,6 +709,7 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
 
     %{
       read_at: Enum.map_join([hour, minute, second], ":", &pad/1),
+      found: length(all),
       total: length(found),
       items: items
     }
@@ -798,6 +830,15 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
   defp put_plan(data, nil), do: Map.delete(data, :plan)
   defp put_plan(data, plan), do: Map.put(data, :plan, plan)
 
+  defp toggle(set, key, true), do: MapSet.delete(set, key)
+  # Keys of findings long gone are dropped.
+  defp toggle(set, key, false) when is_binary(key) do
+    case MapSet.size(set) >= @side_limit do
+      true -> MapSet.new([key])
+      false -> MapSet.put(set, key)
+    end
+  end
+
   defp newest(set, limit) do
     case MapSet.size(set) > limit do
       true -> set |> Enum.sort() |> Enum.take(-limit) |> MapSet.new()
@@ -819,7 +860,7 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
       <.sub_tabs
         tab={@ecto_tab}
         count={txn_count(@ecto_tab, @txn_view, @tagged)}
-        warn?={warn?(@txn_view, @tagged)}
+        warn?={@txn_warn? or @tagged.alert?}
         target={@myself}
       />
       <.notice :if={@notice} notice={@notice} target={@myself} />
@@ -886,9 +927,6 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
 
   defp txn_count("transactions", %{total: total}, _tagged), do: total
   defp txn_count(_tab, _view, %{count: count}), do: count
-
-  defp warn?(%{findings: [_ | _]}, _tagged), do: true
-  defp warn?(_view, %{alert?: alert?}), do: alert?
 
   attr :tab, :string, required: true
   attr :count, :integer, required: true

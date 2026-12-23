@@ -37,7 +37,7 @@ defmodule PhoenixDevToolbar.Panels.EctoTransactions do
       <% else %>
         <.findings :if={@view.findings != []} view={@view} target={@target} />
         <p :if={@view.findings == []} id="pdt-lock-findings-none" class="pdt-txn__note">
-          Nothing found wrong with this page's locks.
+          {@view.no_findings_text}
         </p>
         <.other_pages conflicts={@conflicts} sids={@sids} target={@target} />
         <.controls view={@view} sort={@sort} target={@target} />
@@ -106,15 +106,36 @@ defmodule PhoenixDevToolbar.Panels.EctoTransactions do
           >
             query #{seq}
           </button>
+          <button
+            :if={finding.figure_toggle}
+            type="button"
+            id={"pdt-figure-toggle-#{finding.id}"}
+            class="pdt-button pdt-button--small"
+            phx-click="txn_figure"
+            phx-value-key={finding.figure_toggle.key}
+            phx-target={@target}
+            aria-expanded={to_string(finding.figure_toggle.open?)}
+          >
+            {toggle_text(finding.figure_toggle)}
+          </button>
         </p>
         <.figure :if={finding.figure} id={finding.id} figure={finding.figure} target={@target} />
         <p :if={finding.same_as} id={"pdt-lock-finding-#{finding.id}-same"} class="pdt-hint">
-          The same two transactions as the figure of finding {finding.same_as}, above.
+          The same transactions as the figure of finding {finding.same_as}, above.
         </p>
       </li>
     </ul>
     """
   end
+
+  defp toggle_text(%{open?: open?, sides: sides}),
+    do: verb(open?) <> " " <> what(sides)
+
+  defp verb(true), do: "hide"
+  defp verb(false), do: "show"
+  defp what(1), do: "the transaction"
+  defp what(2), do: "the two transactions"
+  defp what(_more), do: "the transactions"
 
   attr :id, :integer, required: true
   attr :figure, :map, required: true
@@ -126,7 +147,7 @@ defmodule PhoenixDevToolbar.Panels.EctoTransactions do
       id={"pdt-figure-#{@id}"}
       class="pdt-figure pdt-chart"
       role="group"
-      aria-label={"The two sides of finding #{@id}, on one time axis"}
+      aria-label={"The sides of finding #{@id}, on one time axis"}
       data-pdt-shared={to_string(@figure.shared?)}
     >
       <p :if={@figure.note} id={"pdt-figure-note-#{@id}"} class="pdt-txn__note">{@figure.note}</p>
@@ -149,40 +170,48 @@ defmodule PhoenixDevToolbar.Panels.EctoTransactions do
             <.release_line release={@figure.release} />
           </span>
         </div>
-        <button
-          :for={lane <- side.lanes}
-          :key={lane.order}
-          type="button"
-          id={"pdt-figure-#{@id}-#{side.seq}-lock-#{lane.order}"}
-          class={["pdt-line pdt-lane", lane.named? && "pdt-lane--named"]}
-          phx-click="goto_query"
-          phx-value-seq={lane.seq}
-          phx-target={@target}
-          data-pdt-figure-lock={lane.seq}
-          data-pdt-letter={lane.letter}
-        >
-          <span class="pdt-line__label">
-            <span class="pdt-lane__what">
-              <span class="pdt-lane__order">{lane.order}</span>
-              <span class="pdt-lane__letter" title="The same letter is the same row or table">
-                {lane.letter}
+        <div data-pdt-rove>
+          <button
+            :for={{lane, i} <- Enum.with_index(side.lanes)}
+            :key={lane.order}
+            type="button"
+            tabindex={stop(i)}
+            data-pdt-rove-item
+            id={"pdt-figure-#{@id}-#{side.seq}-lock-#{lane.order}"}
+            class={["pdt-line pdt-lane", lane.named? && "pdt-lane--named"]}
+            phx-click="goto_query"
+            phx-value-seq={lane.seq}
+            phx-target={@target}
+            data-pdt-figure-lock={lane.seq}
+            data-pdt-letter={lane.letter}
+          >
+            <span class="pdt-line__label">
+              <span class="pdt-lane__what">
+                <span class="pdt-lane__order">{lane.order}</span>
+                <span
+                  :if={lane.letter}
+                  class="pdt-lane__letter"
+                  title="The same letter is the same row or table"
+                >
+                  {lane.letter}
+                </span>
+                <span class="pdt-lane__mode">{lane.mode_text}</span>
+                <span class="pdt-lane__on" title={lane.table <> " " <> lane.row}>
+                  {lane.table} {lane.row}
+                </span>
               </span>
-              <span class="pdt-lane__mode">{lane.mode_text}</span>
-              <span class="pdt-lane__on" title={lane.table <> " " <> lane.row}>
-                {lane.table} {lane.row}
+              <span class="pdt-lane__state">
+                <.marks marks={lane.marks} />
+                <span>{lane.at_text}, {lane.status}</span>
               </span>
             </span>
-            <span class="pdt-lane__state">
-              <.marks marks={lane.marks} />
-              <span>{lane.at_text}, {lane.status}</span>
+            <span class="pdt-track" aria-hidden="true">
+              <span class="pdt-bar pdt-bar--life" style={vars(side.life)}></span>
+              <.bars lane={lane} />
+              <.release_line release={@figure.release} />
             </span>
-          </span>
-          <span class="pdt-track" aria-hidden="true">
-            <span class="pdt-bar pdt-bar--life" style={vars(side.life)}></span>
-            <.bars lane={lane} />
-            <.release_line release={@figure.release} />
-          </span>
-        </button>
+          </button>
+        </div>
       </div>
       <p :if={@figure.release} class="pdt-line">
         <span class="pdt-line__label"></span>
@@ -245,11 +274,14 @@ defmodule PhoenixDevToolbar.Panels.EctoTransactions do
     ~H"""
     <p id="pdt-txn-legend" class="pdt-legend">
       <span><i class="pdt-key pdt-bar--sql" aria-hidden="true"></i> SQL running</span>
-      <span><i class="pdt-key pdt-bar--asking" aria-hidden="true"></i> lock query (any wait)</span>
-      <span><i class="pdt-key pdt-bar--held" aria-hidden="true"></i> lock held</span>
+      <span>
+        <i class="pdt-key pdt-bar--asking" aria-hidden="true"></i>
+        asking (query running, may include waiting)
+      </span>
+      <span><i class="pdt-key pdt-bar--held" aria-hidden="true"></i> held</span>
       <span>
         <i class="pdt-key pdt-bar--held pdt-bar--implied" aria-hidden="true"></i>
-        held by UPDATE or DELETE
+        held by a write (UPDATE, DELETE, upsert)
       </span>
     </p>
     """
@@ -283,7 +315,7 @@ defmodule PhoenixDevToolbar.Panels.EctoTransactions do
       <p class="pdt-card__head">
         <strong>#{@card.seq}</strong>
         <span class="pdt-card__outcome">{@card.outcome_text}</span>
-        <span class="pdt-card__held">held {known(@card.held_us)}</span>
+        <span class="pdt-card__held">{@card.held_text}</span>
         <span class="pdt-hint">SQL {known(@card.sql_us)} · idle {known(@card.idle_us)}</span>
         <button
           :if={@card.retry_of}
@@ -311,11 +343,13 @@ defmodule PhoenixDevToolbar.Panels.EctoTransactions do
         <.axis :if={@card.span_us} ticks={@card.ticks} />
         <div :if={@card.span_us} class="pdt-line pdt-sql-lane">
           <span class="pdt-line__label">SQL</span>
-          <span class="pdt-track">
+          <span class="pdt-track" data-pdt-rove>
             <button
-              :for={block <- @card.blocks}
+              :for={{block, i} <- Enum.with_index(@card.blocks)}
               :key={block.seq}
               type="button"
+              tabindex={stop(i)}
+              data-pdt-rove-item
               id={"pdt-txn-#{@card.seq}-query-#{block.seq}"}
               class={[
                 "pdt-bar pdt-bar--sql",
@@ -346,48 +380,58 @@ defmodule PhoenixDevToolbar.Panels.EctoTransactions do
             </span>
           </span>
         </div>
-        <button
-          :for={lane <- @card.lanes}
-          :key={lane.order}
-          type="button"
-          id={"pdt-txn-#{@card.seq}-lock-#{lane.order}"}
-          class={["pdt-line pdt-lane", lane.marks != [] && "pdt-lane--named"]}
-          phx-click="goto_query"
-          phx-value-seq={lane.seq}
-          phx-target={@target}
-          data-pdt-row="lock"
-          data-pdt-mode={lane.mode}
-          data-pdt-table={lane.table}
-          data-pdt-requested-us={lane.requested_us}
-          data-pdt-held-us={lane.held_us}
-          data-pdt-result={lane.result}
-        >
-          <span class="pdt-line__label">
-            <span class="pdt-lane__what">
-              <span class="pdt-lane__order">{lane.order}</span>
-              <span class={["pdt-lane__mode", lane.implied? && "pdt-lane__mode--implied"]}>
-                {lane.mode_text}
+        <div :if={@card.lanes != []} data-pdt-rove>
+          <button
+            :for={{lane, i} <- Enum.with_index(@card.lanes)}
+            :key={lane.order}
+            type="button"
+            tabindex={stop(i)}
+            data-pdt-rove-item
+            id={"pdt-txn-#{@card.seq}-lock-#{lane.order}"}
+            class={["pdt-line pdt-lane", lane.marks != [] && "pdt-lane--named"]}
+            phx-click="goto_query"
+            phx-value-seq={lane.seq}
+            phx-target={@target}
+            data-pdt-row="lock"
+            data-pdt-mode={lane.mode}
+            data-pdt-table={lane.table}
+            data-pdt-requested-us={lane.requested_us}
+            data-pdt-held-us={lane.held_us}
+            data-pdt-result={lane.result}
+          >
+            <span class="pdt-line__label">
+              <span class="pdt-lane__what">
+                <span class="pdt-lane__order">{lane.order}</span>
+                <span class={["pdt-lane__mode", lane.implied? && "pdt-lane__mode--implied"]}>
+                  {lane.mode_text}
+                </span>
+                <span class="pdt-lane__on" title={lane.table <> " " <> lane.row}>
+                  {lane.table} {lane.row}
+                </span>
               </span>
-              <span class="pdt-lane__on" title={lane.table <> " " <> lane.row}>
-                {lane.table} {lane.row}
+              <span class="pdt-lane__state">
+                <.marks marks={lane.marks} />
+                <span>{Enum.join([lane.status | lane.notes], " · ")}</span>
+                <span :if={lane.requested_us == nil} class="pdt-hint">asked at an unknown time</span>
+                <span :if={lane.requested_us} class="pdt-sr-only">
+                  asked at {duration(lane.requested_us)} after its begin
+                </span>
               </span>
             </span>
-            <span class="pdt-lane__state">
-              <.marks marks={lane.marks} />
-              <span>{Enum.join([lane.status | lane.notes], " · ")}</span>
-              <span :if={lane.requested_us == nil} class="pdt-hint">asked at an unknown time</span>
-              <span :if={lane.requested_us} class="pdt-sr-only">
-                asked at {duration(lane.requested_us)}
-              </span>
+            <span class="pdt-track" aria-hidden="true">
+              <.bars :if={@card.span_us} lane={lane} />
+              <span :if={@card.ragged?} class="pdt-ragged"></span>
             </span>
-          </span>
-          <span class="pdt-track" aria-hidden="true">
-            <.bars :if={@card.span_us} lane={lane} />
-            <span :if={@card.ragged?} class="pdt-ragged"></span>
-          </span>
-        </button>
+          </button>
+        </div>
       </div>
-      <p :if={@card.lock_count == 0} class="pdt-txn__note pdt-hint">No locks read in its SQL.</p>
+      <p :if={@card.locks_note} class="pdt-txn__note pdt-hint">{@card.locks_note}</p>
+      <p :if={@card.lock_count == 0 and !@card.locks_note} class="pdt-txn__note pdt-hint">
+        No locks read in its SQL.
+      </p>
+      <p :if={@card.crowded?} class="pdt-txn__note pdt-hint">
+        Some statements are too short to show at this scale: open their query rows for the times.
+      </p>
       <p :if={@card.blocks_more > 0} class="pdt-txn__note pdt-hint">
         {@card.blocks_more} more statements not drawn.
       </p>
@@ -408,6 +452,10 @@ defmodule PhoenixDevToolbar.Panels.EctoTransactions do
     </li>
     """
   end
+
+  # One tab stop per group of lanes; arrow keys move inside (rove.mjs).
+  defp stop(0), do: "0"
+  defp stop(_index), do: "-1"
 
   defp known(nil), do: "unknown"
   defp known(us), do: duration(us)
@@ -543,9 +591,12 @@ defmodule PhoenixDevToolbar.Panels.EctoTransactions do
   defp conflicts_hint(:reading), do: "Reading every page…"
   defp conflicts_hint({:error, reason}), do: "Could not read: " <> reason
 
-  defp conflicts_hint(%{read_at: at, total: 0}),
+  defp conflicts_hint(%{read_at: at, found: 0}),
     do: "Read at #{at}: no lock finding on any captured page."
 
+  defp conflicts_hint(%{read_at: at, total: 0}),
+    do: "Read at #{at}: none involves another page."
+
   defp conflicts_hint(%{read_at: at, total: total, items: items}),
-    do: "Read at #{at}: #{length(items)} of #{total} findings across pages."
+    do: "Read at #{at}: #{length(items)} of #{total} findings involving another page."
 end

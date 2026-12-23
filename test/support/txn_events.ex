@@ -10,14 +10,13 @@ defmodule PhoenixDevToolbar.TxnEvents do
   @doc """
   A query of process `who` (an atom or a pid) ending at `ms`, `opts[:took]`
   milliseconds long (default 1). `queued: true` is a query that checked a
-  connection out.
+  connection out; `queue:` is how many of its milliseconds waited for it.
   """
   def query(seq, who, ms, sql, opts \\ []) do
     took = round(Keyword.get(opts, :took, 1) * 1000)
     params = Keyword.get(opts, :params, [])
 
-    times =
-      if Keyword.get(opts, :queued, false), do: %{query_time: took, queue_time: 0}, else: %{}
+    times = times(took, opts[:queue], Keyword.get(opts, :queued, false))
 
     data = %{
       repo: Keyword.get(opts, :repo, DemoWeb.PostgresRepo),
@@ -45,6 +44,14 @@ defmodule PhoenixDevToolbar.TxnEvents do
       duration: took,
       data: data
     }
+  end
+
+  defp times(_took, nil, false), do: %{}
+  defp times(took, nil, true), do: %{query_time: took, queue_time: 0}
+
+  defp times(took, queue, _queued?) do
+    queue = round(queue * 1000)
+    %{query_time: took - queue, queue_time: queue}
   end
 
   def begin(seq, who, ms, opts \\ []),

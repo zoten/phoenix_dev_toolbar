@@ -346,7 +346,8 @@ input:focus-visible, textarea:focus-visible { outline-offset: 0; }
 
 .pdt-empty { margin: 16px; color: var(--pdt-muted); }
 
-.pdt-section { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+/* Positioned: the absolute .pdt-sr-only inside scroll with it, instead of growing the document. */
+.pdt-section { position: relative; flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 /* Dark only: light keeps the browser's own scrollbar, which light-dark() cannot express (no `auto`). */
 :root[data-theme="dark"] .pdt-section { scrollbar-color: color-mix(in srgb, var(--pdt-muted) 45%, var(--pdt-bg)) transparent; }
 @media (prefers-color-scheme: dark) {

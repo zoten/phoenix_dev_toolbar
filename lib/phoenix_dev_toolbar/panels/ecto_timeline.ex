@@ -7,6 +7,7 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
   # findings. Unknown times stay unknown: no bar, never a zero.
 
   alias PhoenixDevToolbar.Components
+  alias PhoenixDevToolbar.Locks
   alias PhoenixDevToolbar.Truncate
 
   @cards 50
@@ -17,6 +18,13 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
   # A figure shows the locks that conflict, not every lock of its transactions.
   @figure_lanes 8
   @gap_us 100_000
+  # Figures drawn without asking for them.
+  @open_figures 2
+  # A database error's victim and the transactions that may be its other side.
+  @partners 3
+  # A bar under this share of the axis is about 3 px: too short to tell apart.
+  @tiny 0.5
+  @cut_marks ["[REDACTED]", "…", "...", "[truncated]"]
   @error_kinds [:deadlock, :lock_timeout, :serialization]
 
   @type view :: %{
@@ -25,6 +33,7 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
           total: non_neg_integer(),
           matching: non_neg_integer(),
           with_locks: non_neg_integer(),
+          no_findings_text: String.t(),
           locks_only?: boolean()
         }
 
@@ -32,7 +41,8 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
   The view of `transactions` (with their statements) and `findings`.
 
   Options: `sort:` (`:newest`, `:longest`, `:idle`), `locks_only:` (nil: on when
-  any transaction has a lock), `open:` (the seqs showing every lane), `pinned:`
+  any transaction has a lock), `open:` (the seqs showing every lane), `figures:`
+  (the figure keys toggled: the first #{@open_figures} are open, the others closed), `pinned:`
   (a seq always among the cards) and `loose:` (a fun from a query seq outside any
   transaction to a transaction-like map, or nil).
   """
@@ -53,13 +63,27 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
 
     %{
       cards: Enum.map(shown, &card(&1, MapSet.member?(open, &1.seq))),
-      findings: findings(Enum.take(findings, @findings), transactions, opts[:loose]),
+      findings:
+        findings
+        |> Enum.take(@findings)
+        |> findings(transactions, opts[:loose])
+        |> fold_figures(Keyword.get_lazy(opts, :figures, &MapSet.new/0)),
+      no_findings_text: no_findings_text(with_locks, transactions),
       total: length(transactions),
       matching: length(matching),
       with_locks: with_locks,
       locks_only?: locks_only?
     }
   end
+
+  # Nothing wrong is only said of locks that were read.
+  defp no_findings_text(0, transactions),
+    do: Enum.find_value(transactions, &locks_note/1) || "No locks read on this page."
+
+  defp no_findings_text(_some, _transactions), do: "Nothing found wrong with this page's locks."
+
+  defp locks_note(txn), do: cut(Map.get(txn, :locks_note), 200)
+  defp open_for_us(txn), do: Map.get(txn, :open_for_us)
 
   defp locks_only(nil, with_locks), do: with_locks > 0
   defp locks_only(choice, _with_locks), do: choice
@@ -85,6 +109,8 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
     limit = if_all(all_lanes?)
     {locks, more} = Enum.split(txn.locks, limit)
 
+    blocks = blocks(offsets, span)
+
     %{
       seq: txn.seq,
       outcome: txn.outcome,
@@ -92,6 +118,9 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
       outcome_text: outcome_text(txn),
       error: cut(txn.error, 200),
       held_us: txn.held_us,
+      held_text: held_text(txn),
+      locks_note: locks_note(txn),
+      crowded?: crowded?(blocks),
       sql_us: txn.sql_us,
       idle_us: txn.idle_us,
       place: place(txn),
@@ -99,7 +128,7 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
       retry_of: txn.retry_of,
       span_us: span,
       ticks: ticks(span),
-      blocks: blocks(offsets, span),
+      blocks: blocks,
       blocks_more: max(length(offsets) - @blocks, 0),
       gap: gap(txn, offsets, span),
       ragged?: txn.outcome in [:open, :lost],
@@ -109,6 +138,23 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
       expanded?: all_lanes?,
       expandable?: length(txn.locks) > @lanes
     }
+  end
+
+  defp held_text(txn) do
+    case {open_for_us(txn), txn.held_us} do
+      {nil, nil} -> "held unknown"
+      {nil, us} -> "held " <> duration(us)
+      {open, _held} -> "open for " <> duration(open)
+    end
+  end
+
+  defp crowded?(blocks) do
+    blocks
+    |> Enum.filter(&(&1.width < @tiny))
+    |> Enum.map(& &1.left)
+    |> Enum.sort()
+    |> Enum.chunk_every(2, 1, :discard)
+    |> Enum.any?(fn [a, b] -> b - a < @tiny end)
   end
 
   defp if_all(true), do: @lanes_all
@@ -137,7 +183,7 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
         requested + lock.duration_us + (lock.held_us || 0)
       end
 
-    Enum.max([txn.held_us || 0, 1] ++ statements ++ locks)
+    Enum.max([txn.held_us || 0, open_for_us(txn) || 0, 1] ++ statements ++ locks)
   end
 
   defp blocks(_offsets, nil), do: []
@@ -186,6 +232,7 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
 
   defp lane(lock, txn, span) do
     marks = marks(lock, txn.findings)
+    {lock, released} = drawn(lock, txn)
 
     %{
       order: lock.order,
@@ -199,14 +246,61 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
       held_us: lock.held_us,
       result: lock.result,
       implied?: not lock.explicit,
-      status: status(lock, txn),
+      status: status(lock, txn, released),
       notes: notes(lock),
       marks: marks,
       query_bar: query_bar(lock, span, 0),
       held_bar: held_bar(lock, txn, span, 0),
-      arrow?: arrow?(lock, txn)
+      arrow?: arrow?(lock, txn, released)
     }
   end
+
+  # The lock as drawn, and why it ended before its transaction did (nil when it
+  # did not). One still held by an open transaction is held for as long as that
+  # has been open.
+  defp drawn(%{requested_us: requested, held_us: held, result: result} = lock, txn)
+       when requested != nil and held != nil and result not in [:none, :failed] do
+    released_at = requested + lock.duration_us + held
+    last = last_end(txn)
+
+    case last != nil and released_at < last do
+      true -> {lock, released(txn, released_at)}
+      false -> {still_held(lock, open_for_us(txn)), nil}
+    end
+  end
+
+  defp drawn(lock, _txn), do: {lock, nil}
+
+  defp still_held(lock, nil), do: lock
+
+  defp still_held(lock, open),
+    do: %{lock | held_us: max(open - lock.requested_us - lock.duration_us, lock.held_us)}
+
+  # Where the last captured statement ended, on the transaction's own axis.
+  defp last_end(%{partial: true}), do: nil
+
+  defp last_end(txn) do
+    case for(%{at: %DateTime{} = at} <- Map.get(txn, :statements, []), do: diff(at, txn.at)) do
+      [] -> txn.held_us
+      ends -> Enum.max(ends)
+    end
+  end
+
+  defp released(txn, released_at) do
+    at_release =
+      for %{at: %DateTime{} = at} = statement <- Map.get(txn, :statements, []),
+          diff(at, txn.at) == released_at,
+          do: statement
+
+    cond do
+      Enum.any?(at_release, & &1.error) -> "released by the error"
+      Enum.any?(at_release, &savepoint?/1) -> "released by a rollback to a savepoint"
+      true -> "released earlier"
+    end
+  end
+
+  defp savepoint?(%{sql: sql}) when is_binary(sql), do: sql =~ ~r/\A\s*rollback\s+to\b/i
+  defp savepoint?(_statement), do: false
 
   defp query_bar(_lock, nil, _offset), do: nil
   defp query_bar(%{requested_us: nil}, _span, _offset), do: nil
@@ -238,9 +332,15 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
   end
 
   # Still held where the drawing stops.
-  defp arrow?(%{result: result}, _txn) when result in [:none, :failed], do: false
-  defp arrow?(%{scope: :advisory_session, held_us: nil}, _txn), do: true
-  defp arrow?(_lock, %{outcome: outcome}), do: outcome in [:open, :lost]
+  defp arrow?(%{result: result}, _txn, _released) when result in [:none, :failed], do: false
+  defp arrow?(_lock, _txn, released) when released != nil, do: false
+  defp arrow?(%{scope: :advisory_session, held_us: nil}, _txn, _released), do: true
+  defp arrow?(_lock, %{outcome: outcome}, _released), do: outcome in [:open, :lost]
+
+  defp status(lock, txn, nil), do: status(lock, txn)
+
+  defp status(lock, _txn, released),
+    do: asked(lock) <> ", then held #{duration(lock.held_us)}, " <> released
 
   defp status(%{result: :failed} = lock, txn),
     do: "failed after #{duration(lock.duration_us)}" <> failure(txn.error_kind)
@@ -250,8 +350,11 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
 
   defp status(%{result: :none} = lock, _txn), do: asked(lock) <> ", no rows: nothing locked"
 
-  defp status(%{result: :unknown} = lock, _txn),
+  defp status(%{result: :unknown, option: :try} = lock, _txn),
     do: asked(lock) <> ", may not have been taken (try lock)"
+
+  defp status(%{result: :unknown} = lock, _txn),
+    do: asked(lock) <> ", whether it was taken is unknown"
 
   defp status(%{held_us: nil, scope: :advisory_session} = lock, _txn),
     do: asked(lock) <> ", not released by the end of the capture"
@@ -339,7 +442,8 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
         count: finding.count,
         transactions: finding.transactions,
         queries: loose_seqs(finding, named),
-        figure: figure(finding, named, findings, by_seq, loose),
+        figure: figure(finding, named, transactions, loose),
+        figure_toggle: nil,
         same_as: nil
       }
     end)
@@ -347,17 +451,41 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
     |> elem(0)
   end
 
-  # Two findings about the same two transactions share one figure.
+  # Findings about the same transactions share one figure.
   defp once(%{figure: nil} = finding, drawn), do: {finding, drawn}
 
   defp once(finding, drawn) do
-    pair = finding.figure.sides |> Enum.map(& &1.seq) |> Enum.sort()
+    key = figure_key(finding.figure)
 
     case drawn do
-      %{^pair => id} -> {%{finding | figure: nil, same_as: id}, drawn}
-      _first -> {finding, Map.put(drawn, pair, finding.id)}
+      %{^key => id} -> {%{finding | figure: nil, same_as: id}, drawn}
+      _first -> {finding, Map.put(drawn, key, finding.id)}
     end
   end
+
+  defp figure_key(figure),
+    do: figure.sides |> Enum.map(& &1.seq) |> Enum.sort() |> Enum.join("-")
+
+  # The first figures are open and the others closed, until toggled. A closed
+  # one is not rendered.
+  defp fold_figures(findings, toggled) do
+    findings
+    |> Enum.map_reduce(0, fn
+      %{figure: nil} = finding, index ->
+        {finding, index}
+
+      finding, index ->
+        key = figure_key(finding.figure)
+        open? = index < @open_figures != MapSet.member?(toggled, key)
+        toggle = %{key: key, open?: open?, sides: length(finding.figure.sides)}
+        figure = if_open(finding.figure, open?)
+        {%{finding | figure: figure, figure_toggle: toggle}, index + 1}
+    end)
+    |> elem(0)
+  end
+
+  defp if_open(figure, true), do: figure
+  defp if_open(_figure, false), do: nil
 
   # The queries it names that belong to none of its transactions.
   defp loose_seqs(finding, named) do
@@ -368,7 +496,7 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
   defp severity(kind) when kind in @error_kinds, do: :error
   defp severity(_kind), do: :warn
 
-  defp figure(%{kind: :waited} = finding, named, _findings, _by_seq, loose) do
+  defp figure(%{kind: :waited} = finding, named, _transactions, loose) do
     case {named, loose_side(finding, named, loose)} do
       {[one, two], _} -> draw(finding, order_waiter(finding, one, two), nil)
       {[holder], %{} = waiter} -> draw(finding, [waiter, holder], nil)
@@ -376,33 +504,117 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
     end
   end
 
-  defp figure(finding, [one, two | _], _findings, _by_seq, _loose),
+  defp figure(finding, [one, two | _], _transactions, _loose),
     do: draw(finding, [one, two], nil)
 
-  # A database error names the victim only. The other side is taken from the
-  # finding that relates it to another transaction, and said to be likely.
-  defp figure(%{kind: kind} = finding, [victim], findings, by_seq, _loose)
+  # A database error names the victim only.
+  defp figure(%{kind: kind} = finding, [victim], transactions, _loose)
        when kind in @error_kinds do
-    related =
-      Enum.find(findings, fn other ->
-        other.kind in [:opposite_order, :waited] and victim.seq in other.transactions and
-          length(other.transactions) == 2
-      end)
+    {partners, seqs} = transactions |> partners(finding, victim) |> Enum.unzip()
 
-    with %{transactions: ids} <- related,
-         [partner] <- ids -- [victim.seq],
-         %{} = partner <- by_seq[partner] do
-      draw(
-        %{finding | seqs: finding.seqs ++ related.seqs},
-        [victim, partner],
-        "The database names only the victim: ##{partner.seq} is likely the other side."
-      )
+    draw(
+      %{finding | seqs: finding.seqs ++ Enum.concat(seqs)},
+      [victim | partners],
+      partners_note(partners)
+    )
+  end
+
+  defp figure(_finding, _named, _transactions, _loose), do: nil
+
+  # The captured transactions that were running while the victim's query failed
+  # and held, or asked for, a conflicting lock on a row or table of its own:
+  # those on a row provably the same, else those where it cannot be told. Each
+  # with the queries of those locks.
+  defp partners(transactions, %{seqs: [failed | _]}, victim) do
+    with %{at: %DateTime{} = at} = statement <-
+           Enum.find(Map.get(victim, :statements, []), &(&1.seq == failed)),
+         wanted when wanted != [] <-
+           victim.locks |> Enum.reject(&(&1.result == :none)) |> Enum.take(@lanes_all) do
+      window = {unix(at) - (statement.duration_us || 0), unix(at)}
+
+      found =
+        for %{partial: false, held_us: held} = txn <- transactions,
+            held != nil,
+            txn.seq != victim.seq,
+            locks = alive(txn, window),
+            match = best_match(wanted, locks),
+            match != nil,
+            do: {match, txn}
+
+      found
+      |> prefer_same()
+      |> Enum.take(@partners)
+      |> Enum.map(fn {{_level, seqs}, txn} -> {txn, seqs} end)
     else
-      _none -> nil
+      _none -> []
     end
   end
 
-  defp figure(_finding, _named, _findings, _by_seq, _loose), do: nil
+  defp prefer_same(found) do
+    case Enum.filter(found, &match?({{:same, _}, _}, &1)) do
+      [] -> found
+      same -> same
+    end
+  end
+
+  # The locks a transaction had asked for, and not yet given up, in the window.
+  defp alive(txn, {from, to}) do
+    start = unix(txn.at)
+
+    for %{requested_us: requested} = lock <- txn.locks,
+        requested != nil,
+        lock.result != :none,
+        start + requested <= to,
+        until(txn, lock, start + requested) >= from,
+        do: lock
+  end
+
+  defp until(txn, lock, asked) do
+    case {txn.outcome, lock.result} do
+      {:open, result} when result != :failed -> :infinity
+      _ended -> asked + lock.duration_us + (lock.held_us || 0)
+    end
+  end
+
+  # nil, or {:same | :unknown, the seqs of the conflicting locks}.
+  defp best_match(wanted, locks) do
+    matches =
+      for lock <- locks,
+          mine <- wanted,
+          level = level(mine, lock),
+          level != :different,
+          Locks.conflict?(spec(mine), spec(lock)),
+          do: {level, lock.seq}
+
+    case matches do
+      [] ->
+        nil
+
+      _some ->
+        best = if_same(Enum.any?(matches, &match?({:same, _}, &1)))
+        {best, for({^best, seq} <- matches, uniq: true, do: seq)}
+    end
+  end
+
+  defp if_same(true), do: :same
+  defp if_same(false), do: :unknown
+
+  defp spec(lock),
+    do: %{mode: lock.mode, scope: lock.scope, write: write(lock.mode, lock[:sql])}
+
+  defp write(:write, "DELETE" <> _), do: :delete
+  defp write(_mode, _sql), do: :update
+
+  defp partners_note([]),
+    do: "The database names only the victim, and the other side was not captured on this page."
+
+  defp partners_note([partner]),
+    do: "The database names only the victim: ##{partner.seq} is likely the other side."
+
+  defp partners_note(partners),
+    do:
+      "The database names only the victim: one of " <>
+        Enum.map_join(partners, ", ", &"##{&1.seq}") <> " is likely the other side."
 
   # The waiter (its query is the first the finding names) goes on top.
   defp order_waiter(%{seqs: [waiter | _]}, one, two) do
@@ -421,7 +633,7 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
 
   defp loose_side(_finding, _named, _loose), do: nil
 
-  # Both sides on one axis when they ran near each other, else each from its
+  # All sides on one axis when they ran near each other, else each from its
   # own start. nil when a start or a length is unknown.
   defp draw(finding, sides, note) do
     case Enum.all?(sides, &(&1.held_us != nil)) do
@@ -450,10 +662,10 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
       ticks: ticks(span),
       release: release(finding, sides, offsets, span, shared?),
       sides:
-        [sides, offsets, lengths, conflicting]
+        [sides, offsets, lengths, conflicting, letters]
         |> Enum.zip()
-        |> Enum.map(fn {txn, offset, length, locks} ->
-          side(txn, offset, length, locks, letters, span, finding)
+        |> Enum.map(fn {txn, offset, length, locks, lettered} ->
+          side(txn, offset, length, Enum.zip(locks, lettered), span, finding)
         end)
     }
   end
@@ -464,13 +676,17 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
         requested + lock.duration_us + (lock.held_us || 0)
       end
 
-    Enum.max([txn.held_us] ++ ends)
+    Enum.max([txn.held_us, open_for_us(txn) || 0] ++ ends)
   end
 
-  # Near enough that one axis still shows each of them.
-  defp shared?(starts, lengths) do
-    [{start_a, length_a}, {start_b, length_b}] = starts |> Enum.zip(lengths) |> Enum.sort()
-    start_b - (start_a + length_a) <= Enum.max([length_a, length_b, @gap_us])
+  # Near enough that one axis still shows each of them next to the first.
+  defp shared?([start | starts], [length | lengths]) do
+    starts
+    |> Enum.zip(lengths)
+    |> Enum.all?(fn other ->
+      [{start_a, length_a}, {start_b, length_b}] = Enum.sort([{start, length}, other])
+      start_b - (start_a + length_a) <= Enum.max([length_a, length_b, @gap_us])
+    end)
   end
 
   defp offsets_on(true, starts, first), do: Enum.map(starts, &(&1 - first))
@@ -478,10 +694,10 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
 
   defp apart_note(true, _starts), do: nil
 
-  defp apart_note(false, [a, b]),
+  defp apart_note(false, starts),
     do:
-      "These two did not run at the same time (started #{duration(abs(a - b))} apart): " <>
-        "each is drawn from its own start."
+      "These did not run at the same time (started " <>
+        "#{duration(Enum.max(starts) - Enum.min(starts))} apart): each is drawn from its own start."
 
   defp join_notes(notes) do
     case Enum.reject(notes, &is_nil/1) do
@@ -490,20 +706,28 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
     end
   end
 
-  # Per side, the locks on a resource the other side locks too; failing that,
-  # on a table it locks, else the ones the finding names.
-  defp conflicting(finding, [one, two]) do
-    Enum.map([{one, two}, {two, one}], fn {txn, other} ->
-      locks =
-        first_found([
-          fn -> shared_by(txn, other, &resource/1) end,
-          fn -> shared_by(txn, other, & &1.tables) end,
-          fn -> Enum.filter(txn.locks, &(&1.seq in finding.seqs)) end,
-          fn -> txn.locks end
-        ])
+  # Per side, the locks on a resource the other side locks too (the first side
+  # against all the others); failing that, on a table it locks, else the ones
+  # the finding names.
+  defp conflicting(finding, [first | others]) do
+    theirs = %{locks: Enum.flat_map(others, & &1.locks)}
 
-      locks |> prefer(finding.seqs) |> Enum.take(@figure_lanes) |> Enum.sort_by(& &1.order)
-    end)
+    [
+      pick(finding, first, theirs)
+      | Enum.map(others, &pick(finding, &1, first))
+    ]
+  end
+
+  defp pick(finding, txn, other) do
+    locks =
+      first_found([
+        fn -> shared_by(txn, other, &keys/1) end,
+        fn -> shared_by(txn, other, & &1.tables) end,
+        fn -> Enum.filter(txn.locks, &(&1.seq in finding.seqs)) end,
+        fn -> txn.locks end
+      ])
+
+    locks |> prefer(finding.seqs) |> Enum.take(@figure_lanes) |> Enum.sort_by(& &1.order)
   end
 
   defp first_found([last]), do: last.()
@@ -516,25 +740,90 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
   end
 
   defp shared_by(txn, other, key) do
-    theirs = MapSet.new(other.locks, key)
-    Enum.filter(txn.locks, &(MapSet.member?(theirs, key.(&1)) and &1.tables != []))
+    theirs = other.locks |> Enum.flat_map(&List.wrap(key.(&1))) |> MapSet.new()
+
+    Enum.filter(txn.locks, fn lock ->
+      lock.tables != [] and Enum.any?(List.wrap(key.(lock)), &MapSet.member?(theirs, &1))
+    end)
   end
 
   defp prefer(locks, seqs), do: Enum.sort_by(locks, &(&1.seq not in seqs))
 
-  defp resource(lock), do: {lock.scope == :table, lock.tables, row_text(lock)}
+  # What surely identifies what a lock is on: the table of a table lock; else
+  # the table and row, and the query with its params. Empty when neither is known.
+  defp keys(%{scope: :table, tables: tables}), do: [{:table, tables}]
+  defp keys(%{option: :skip_locked}), do: []
+  defp keys(lock), do: row_key(lock) ++ query_key(lock)
 
-  # The same letter on both sides is the same row or table.
-  defp letters(sides) do
-    sides
-    |> Enum.concat()
-    |> Enum.map(&resource/1)
-    |> Enum.uniq()
-    |> Enum.with_index()
-    |> Map.new(fn {resource, i} -> {resource, <<?A + rem(i, 26)>>} end)
+  defp row_key(lock) do
+    case Map.get(lock, :row) do
+      row when is_binary(row) -> [{:row, lock.tables, row}]
+      _unknown -> []
+    end
   end
 
-  defp side(txn, offset, length, locks, letters, span, finding) do
+  # Cut or redacted text says nothing about being equal.
+  defp query_key(%{sql: sql, rows: rows}) when is_binary(sql) and is_binary(rows) do
+    case String.ends_with?(sql, " [truncated]") or String.contains?(rows, @cut_marks) do
+      true -> []
+      false -> [{:query, sql, rows}]
+    end
+  end
+
+  defp query_key(_lock), do: []
+
+  # Whether two locks are on the same thing, provably not, or it cannot be told.
+  defp level(a, b) do
+    cond do
+      advisory?(a) != advisory?(b) -> :different
+      not advisory?(a) and disjoint?(a.tables, b.tables) -> :different
+      :table in [a.scope, b.scope] -> :same
+      Enum.any?(keys(a), &(&1 in keys(b))) -> :same
+      other_row?(a, b) -> :different
+      true -> :unknown
+    end
+  end
+
+  defp advisory?(%{scope: scope}), do: scope in [:advisory_xact, :advisory_session]
+
+  defp disjoint?(a, b), do: a -- b == a
+
+  defp other_row?(a, b) do
+    case {row_key(a), row_key(b), query_key(a), query_key(b)} do
+      {[one], [two], _, _} -> one != two
+      {_, _, [{:query, sql, one}], [{:query, sql, two}]} -> one != two
+      _cannot_tell -> false
+    end
+  end
+
+  # Per side and lock, a letter: the same one is the same row or table. nil
+  # when what a lock is on is not known.
+  defp letters(sides) do
+    {letters, _seen} =
+      Enum.map_reduce(sides, %{}, fn locks, seen ->
+        Enum.map_reduce(locks, seen, &letter/2)
+      end)
+
+    letters
+  end
+
+  defp letter(lock, seen) do
+    case keys(lock) do
+      [] ->
+        {nil, seen}
+
+      keys ->
+        letter = Enum.find_value(keys, &seen[&1]) || next_letter(seen)
+        {letter, Enum.reduce(keys, seen, &Map.put(&2, &1, letter))}
+    end
+  end
+
+  defp next_letter(seen) do
+    used = seen |> Map.values() |> Enum.uniq() |> length()
+    <<?A + rem(used, 26)>>
+  end
+
+  defp side(txn, offset, length, locks, span, finding) do
     %{
       seq: txn.seq,
       loose?: Map.get(txn, :loose?, false),
@@ -542,31 +831,33 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
       outcome_text: outcome_text(txn),
       life: %{left: percent(offset, span), width: percent(length, span)},
       lanes:
-        Enum.map(locks, fn lock ->
+        Enum.map(locks, fn {lock, letter} ->
+          {drawn, released} = drawn(lock, txn)
+
           %{
             order: lock.order,
             seq: lock.seq,
-            letter: letters[resource(lock)],
+            letter: letter,
             mode: lock.mode,
             mode_text: mode_text(lock),
             table: table_text(lock),
             row: row_text(lock),
             implied?: not lock.explicit,
             result: lock.result,
-            status: status(lock, txn),
+            status: status(drawn, txn, released),
             at_text: at_text(lock, offset),
             marks: marks(lock, [finding]),
             named?: lock.seq in finding.seqs,
-            query_bar: query_bar(lock, span, offset),
-            held_bar: held_bar(lock, txn, span, offset),
-            arrow?: arrow?(lock, txn)
+            query_bar: query_bar(drawn, span, offset),
+            held_bar: held_bar(drawn, txn, span, offset),
+            arrow?: arrow?(drawn, txn, released)
           }
         end)
     }
   end
 
   defp at_text(%{requested_us: nil}, _offset), do: "asked at an unknown time"
-  defp at_text(%{requested_us: at}, offset), do: "asked at #{duration(offset + at)}"
+  defp at_text(%{requested_us: at}, offset), do: "asked at #{duration(offset + at)} on this axis"
 
   # Where the holder of a wait ended: the line the waiter's query ends on.
   defp release(%{kind: :waited, seqs: [_waiter, held]}, sides, offsets, span, true) do

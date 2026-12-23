@@ -82,22 +82,29 @@ positions and words in the pure `Panels.EctoTimeline`):
 
 - Findings first, each a sentence, `certain` or `likely`, linked to what it names.
   One about two transactions (or a transaction and a statement outside any) draws
-  them on one time axis: their conflicting locks, numbered in the order taken, the
-  same letter on the same row or table, a line where the holder of a wait ended.
-  Sides that did not run near each other are each drawn from their own start, and
-  it says so. A database error names the victim only: the other side is taken from
-  an opposite order or wait finding and said to be likely. Two findings about one
-  pair share a figure.
+  them on one time axis: their conflicting locks, numbered in the order taken, a
+  line where the holder of a wait ended. The same letter means provably the same
+  table and row (the lock's `row`, or the same SQL and params); what cannot be told
+  has no letter. Sides that did not run near each other are each drawn from their
+  own start, and it says so. The figures of the first two findings are open, the
+  others behind a button. Findings about the same transactions share one.
+- A database error names the victim only. The other side is any captured
+  transaction that was running while the failed query did and held, or asked for, a
+  conflicting lock on a row or table of the victim (one provably the same wins):
+  said to be likely, "one of" when several, and the victim alone when none was
+  captured.
 - A card per transaction (newest, longest or most idle; those with locks by
   default): a SQL lane where silences show, then a lane per lock, hatched while the
-  query that asked ran, solid while held. Unknown times get words and no bar.
+  query that asked ran, solid while held. A lock given up before the transaction
+  ended (an error, a rollback to a savepoint) says so. Unknown times get words and
+  no bar. Each group of lanes is one tab stop, arrow keys move inside.
 - A lane or a statement goes to its query row, a row back to its transaction. A row
   the filter hides or the list no longer keeps is said, not skipped.
 - "Check other pages" runs `lock_conflicts/1` in a task, one at a time, cancelled on
-  a page change; this page's come first.
+  a page change. What only this page has is not repeated.
 - Server rendered HTML, no chart library: the bars are decoration, every fact is
-  also text, and mode and state are never colour alone. The one script brings a
-  linked row into view (`reveal.mjs`).
+  also text, and mode and state are never colour alone. Two small scripts: bring a
+  linked row into view (`reveal.mjs`), arrow keys in the lanes (`rove.mjs`).
 - Cost and bounds: read only while the sub-tab is shown, at most every 500 ms (and
   once when the tab's page is loaded, for its warn mark; on the Queries view the
   mark otherwise follows only the database's lock errors and locks outside a
