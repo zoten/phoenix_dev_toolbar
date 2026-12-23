@@ -45,6 +45,14 @@ defmodule PhoenixDevToolbar.Config do
   @spec reserve_space?() :: boolean()
   def reserve_space?, do: Application.get_env(:phoenix_dev_toolbar, :reserve_space, true) != false
 
+  @doc """
+  Whether the toolbar's script tag is injected into HTML pages (ADR 04): `inject:`,
+  `true` unless set to exactly `false`. Capture, the panel and MCP do not depend on
+  it. Never logs (`warn_ui/0` does).
+  """
+  @spec inject?() :: boolean()
+  def inject?, do: Application.get_env(:phoenix_dev_toolbar, :inject, true) != false
+
   @type pill_corner :: :bottom_right | :bottom_left | :top_right | :top_left
 
   @corners [:bottom_right, :bottom_left, :top_right, :top_left]
@@ -150,13 +158,23 @@ defmodule PhoenixDevToolbar.Config do
   defp valid_label(fun) when is_function(fun, 1), do: fun
   defp valid_label(_invalid), do: nil
 
-  @doc "Logs, at boot, an invalid `pill_corner:`, `shortcut:`, `inspect_nodes:` or `label:` and what is used instead."
+  @doc "Logs, at boot, an invalid `inject:`, `pill_corner:`, `shortcut:`, `inspect_nodes:` or `label:` and what is used instead."
   @spec warn_ui() :: :ok
   def warn_ui do
+    warn_inject(Application.get_env(:phoenix_dev_toolbar, :inject, true))
     warn_pill_corner(Application.get_env(:phoenix_dev_toolbar, :pill_corner))
     warn_shortcut(Application.get_env(:phoenix_dev_toolbar, :shortcut))
     warn_inspect_nodes(Application.get_env(:phoenix_dev_toolbar, :inspect_nodes))
     warn_label(Application.get_env(:phoenix_dev_toolbar, :label))
+  end
+
+  defp warn_inject(value) when is_boolean(value), do: :ok
+
+  defp warn_inject(invalid) do
+    Logger.warning(
+      "[phoenix_dev_toolbar] invalid inject: #{inspect(invalid, limit: 5)}, " <>
+        "expected true or false. Using true."
+    )
   end
 
   defp warn_label(nil), do: :ok

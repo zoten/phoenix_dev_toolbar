@@ -226,6 +226,40 @@ defmodule PhoenixDevToolbar.PlugTest do
     end
   end
 
+  describe "with inject: false" do
+    setup do: put_app_env(:inject, false)
+
+    test "the response keeps its body, etag and content-length" do
+      length = Integer.to_string(byte_size(@page))
+
+      conn =
+        page_conn()
+        |> ToolbarPlug.call(@opts)
+        |> put_resp_header("etag", ~s("abc"))
+        |> put_resp_header("content-length", length)
+        |> put_resp_content_type("text/html")
+        |> send_resp(200, @page)
+
+      assert conn.resp_body == @page
+      assert get_resp_header(conn, "etag") == [~s("abc")]
+      assert get_resp_header(conn, "content-length") == [length]
+    end
+
+    test "the request is still tracked and recorded, as not injected" do
+      conn = respond(page_conn())
+
+      assert {:ok, %Session{kind: :request, path: "/users"}} = Store.session(sid(conn))
+      assert [%Event{data: %{injected?: false, status: 200}}] = Store.events(sid(conn))
+    end
+
+    test "any other value still injects" do
+      for value <- [true, nil, "false", 0] do
+        put_app_env(:inject, value)
+        assert [_tag] = page_conn() |> respond() |> loader_tags()
+      end
+    end
+  end
+
   describe "responses left untouched" do
     test "non HTML content types, non 200 statuses and bodies without </body>" do
       json = respond(page_conn(), @opts, "application/json", 200, ~s({"a":"</body>"}))

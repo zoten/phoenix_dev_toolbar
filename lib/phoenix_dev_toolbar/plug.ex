@@ -30,6 +30,14 @@ defmodule PhoenixDevToolbar.Plug do
           # or, if your plug stores it elsewhere
           plug PhoenixDevToolbar.Plug, nonce_assign: :my_nonce
 
+  ## Capture without the bar
+
+  `config :phoenix_dev_toolbar, inject: false` (any other value injects) leaves
+  every response as the app sent it, for screenshots and browser tests, while
+  pages are still tracked and the panel and MCP still answer. Without the script
+  in the page there is no client side `phx:` event log and no element inspector,
+  and the page's sid is not in its HTML: `list_pages` returns it.
+
   ## Standalone panel
 
   The panel also opens in a browser tab of its own, for example from a
@@ -466,7 +474,14 @@ defmodule PhoenixDevToolbar.Plug do
       conn
   end
 
-  defp maybe_inject(%Conn{state: :set, status: 200, resp_body: body} = conn, sid, opts)
+  defp maybe_inject(conn, sid, opts) do
+    case Config.inject?() do
+      true -> inject(conn, sid, opts)
+      false -> {conn, false}
+    end
+  end
+
+  defp inject(%Conn{state: :set, status: 200, resp_body: body} = conn, sid, opts)
        when body != nil do
     with true <- html?(conn),
          true <- identity_encoding?(conn),
@@ -491,7 +506,7 @@ defmodule PhoenixDevToolbar.Plug do
     end
   end
 
-  defp maybe_inject(conn, _sid, _opts), do: {conn, false}
+  defp inject(conn, _sid, _opts), do: {conn, false}
 
   # Compressed bodies are left alone (they would not contain </body> anyway).
   defp identity_encoding?(conn) do
