@@ -319,11 +319,27 @@ defmodule Demo.CounterLive do
   @moduledoc false
   use Phoenix.LiveView
 
+  import Ecto.Query
+
   alias Demo.Click
   alias Demo.Repo
 
-  def mount(_params, _session, socket),
-    do: {:ok, assign(socket, clicks: Repo.aggregate(Click, :count))}
+  def mount(_params, _session, socket) do
+    if connected?(socket), do: Phoenix.PubSub.subscribe(Demo.PubSub, topic(socket))
+    {:ok, assign(socket, clicks: Repo.aggregate(Click, :count), recent: [])}
+  end
+
+  # One click whose queries run in the callback, in a task, in handle_info and
+  # in handle_async: what the MCP tool page_interaction counts.
+  def handle_event("interaction", _params, socket) do
+    socket = record(socket, "interaction")
+    Phoenix.PubSub.broadcast(Demo.PubSub, topic(socket), :reload)
+
+    {:noreply,
+     start_async(socket, :recent, fn ->
+       Repo.all(from(c in Click, order_by: [desc: c.id], limit: 3, select: c.label))
+     end)}
+  end
 
   def handle_event("click", _params, socket), do: {:noreply, record(socket, "fast")}
 
@@ -361,6 +377,17 @@ defmodule Demo.CounterLive do
     {:noreply, socket}
   end
 
+  def handle_info(:reload, socket),
+    do: {:noreply, assign(socket, clicks: Repo.aggregate(Click, :count))}
+
+  def handle_async(:recent, {:ok, recent}, socket) do
+    count = Repo.aggregate(Click, :count)
+    {:noreply, assign(socket, recent: recent, clicks: count)}
+  end
+
+  # One topic per tab's LiveView: another tab's click is not reloaded here.
+  defp topic(socket), do: "counter:" <> socket.id
+
   defp record(socket, label) do
     Repo.insert!(%Click{label: label})
     assign(socket, clicks: Repo.aggregate(Click, :count))
@@ -372,10 +399,12 @@ defmodule Demo.CounterLive do
     <p>Each click runs queries inside <code>handle_event/3</code>: they show up live.</p>
     <button id="click" phx-click="click">Click</button>
     <button id="slow" phx-click="slow">Slow handler (400 ms)</button>
+    <button id="interaction" phx-click="interaction">Click with task and broadcast</button>
     <button id="fail" phx-click="fail">Failing query</button>
     <button id="checkout" phx-click="checkout" phx-value-fail="false">Checkout span</button>
     <button id="checkout-fail" phx-click="checkout" phx-value-fail="true">Failing checkout</button>
     <p>{@clicks} clicks so far.</p>
+    <p :if={@recent != []}>Latest: {Enum.join(@recent, ", ")}</p>
     """
   end
 end

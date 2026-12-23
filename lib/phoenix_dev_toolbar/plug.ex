@@ -86,8 +86,8 @@ defmodule PhoenixDevToolbar.Plug do
 
   `<path>/mcp` is an MCP server (Streamable HTTP, MCP 2025-03-26 to 2026-07-28)
   with read-only tools over `PhoenixDevToolbar.Report`: `list_pages`,
-  `page_summary`, `page_queries`, `page_callbacks`, `page_n_plus_one` and
-  `page_errors`. By default it answers only clients on this machine (a loopback
+  `page_summary`, `page_queries`, `page_callbacks`, `page_interaction` (the
+  queries one LiveView event caused), `page_n_plus_one` and `page_errors`. By default it answers only clients on this machine (a loopback
   peer or one of the machine's own addresses, no proxy headers), with an allowed
   `Host` and no foreign `Origin`. It is on with the toolbar:
 

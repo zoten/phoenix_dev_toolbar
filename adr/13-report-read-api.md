@@ -95,6 +95,35 @@ Store, built for IEx and agents:
   `handle_info` within 100 ms in one span merge into one entry, and a
   `handle_info` that runs no query is invisible. `summary.callbacks` counts and
   times real callbacks only. Request sessions are never unattributed.
+- `interaction(target, opts)` counts the queries one `handle_event` caused (a LiveView's
+  or a LiveComponent's): the newest one, or the newest named `event:`; nil without it.
+  An event occupies `[at - duration, at]`. The window opens at the callback's start and
+  closes at the page's next `handle_event`, or at the first gap longer than `quiet_ms:`
+  (500; from the latest end so far to the next start, over LiveView callbacks, renders
+  and queries of the target's sessions) with no later query of the event's own tasks.
+  Those tasks' queries (their `pids` hold one of the event's `async_pids`, ADR 02)
+  always count, also past the window. Queries of tasks already running (`async_running`)
+  or started by another event never do. Each counted query is in one bucket, in this
+  order:
+
+  | Bucket | Rule | Certainty |
+  |---|---|---|
+  | `tasks` | run by a task the event started (also while the callback runs, whose span it then carries) | certain |
+  | `callback` | same `{sid, span}` as the `handle_event` | certain |
+  | `follow_up` | owned by another callback or render | likely |
+  | `inferred` | anything else in the window: `handle_info`, `handle_async` | guess |
+
+  Transaction statements and framework noise are in no bucket, counted in `transactions`
+  and `noise`. The result has `total`, the buckets (`count`, `total_us`; `tasks` also
+  `started`), `groups` by bucket, caller and SQL (at most 50, `groups_total` in all),
+  `window_us`, `settled` (no task of the event alive and `quiet_ms` passed since the last
+  activity), `overlapped` (the next event closed the window, or an earlier event's task
+  ran in it), `usable` and `reason`. `usable` is false, with a sentence saying what to
+  do, when the event raised, a session of the target dropped events (the time of the
+  loss is unknown), trimming reached the window, it is overlapped or not settled.
+  Trimming is oldest first (ADR 03), so it reached the window only when a session of
+  the window trimmed events and holds no uncounted query older than the window's start.
+  The pure rules live in the internal `Report.Interaction`.
 - A target is a sid, a session map or a list of sids. A request target includes
   the LiveView sessions whose parent it is (its connected mount, `children: true`
   by default), so one call covers the dead render and the connected mount. Live
@@ -160,4 +189,12 @@ Store, built for IEx and agents:
 - A raw Repo query failure in `recent_errors` has no callback context (the source is `:ecto`, no view or callback).
 - In the Markdown a dead render's and a connected mount's `mount` and `handle_params` rows look alike (same view and callback): the report does not say which session ran them.
 - `compare` reads at most 50 N+1 groups per side (summary cap): a larger set can yield false fixed or new.
+- `interaction/2`: `inferred` may hold another tab's broadcast or a poll. A task that
+  ends without a query after a long silence hides its `handle_async` queries unless
+  `quiet_ms` is raised. A page the event navigates to is another page. Processes without
+  `$callers` are not seen. Tasks running before the event are known per socket: a task
+  the parent LiveView started in `mount` is not told apart for a component's event (nor
+  the reverse). With 20 or more tasks already running, new ones count as `inferred`.
+  A next event still running is not captured yet, so its queries read as `inferred`
+  until it ends.
 - Assigns snapshots, client `phx:*` events and the component tree are not exposed.

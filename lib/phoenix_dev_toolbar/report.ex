@@ -49,12 +49,14 @@ defmodule PhoenixDevToolbar.Report do
   alias PhoenixDevToolbar.Plugins
   alias PhoenixDevToolbar.QueryFrames
   alias PhoenixDevToolbar.Report.Compare
+  alias PhoenixDevToolbar.Report.Interaction
   alias PhoenixDevToolbar.Report.Markdown
   alias PhoenixDevToolbar.Session
   alias PhoenixDevToolbar.Store
   alias PhoenixDevToolbar.Truncate
 
   @slowest 5
+  @quiet_ms 500
   @compare_cap Compare.cap()
   @burst_gap_us 100_000
   @unattributed_origins 5
@@ -546,6 +548,75 @@ defmodule PhoenixDevToolbar.Report do
           still: non_neg_integer()
         }
 
+  @typedoc "An option of `interaction/2`."
+  @type interaction_opt :: {:event, String.t()} | {:quiet_ms, pos_integer()}
+
+  @typedoc """
+  One group of `t:interaction/0`'s queries: the same bucket, caller and SQL
+  (cut to #{@sql_preview} bytes).
+  """
+  @type interaction_group :: %{
+          bucket: :callback | :tasks | :follow_up | :inferred,
+          caller: String.t() | nil,
+          sql: String.t() | nil,
+          count: pos_integer(),
+          total_us: non_neg_integer()
+        }
+
+  @typedoc """
+  The queries one LiveView or LiveComponent event caused (`interaction/2`).
+  `sid`, `seq`, `span`, `at`, `event`, `view`, `component`, `duration_us` and
+  `error` are the `handle_event`'s own, as on `t:callback/0`. `window_us` runs
+  from the callback's start to the last activity read with it.
+
+  `total` is split into four buckets that do not overlap: `callback` (run by
+  the callback itself: certain), `tasks` (run by the async tasks it started,
+  `started` of them: certain), `follow_up` (owned by another callback or render
+  of the window: likely) and `inferred` (owned by none, such as `handle_info`
+  and `handle_async`: a guess, which may hold another tab's broadcast or a
+  poll). Transaction statements and framework noise are in none of them,
+  counted in `transactions` and `noise`. `groups` lists the counted queries,
+  most first, at most 50 of `groups_total`.
+
+  `settled` is false while a task of the event runs or the page has not been
+  quiet for `quiet_ms`; `overlapped` is true when another event ran before this
+  one settled, or an earlier event's task ran in it. Pin a count as a budget
+  only when `usable`; otherwise `reason` says what to do.
+  """
+  @type interaction :: %{
+          sid: sid(),
+          seq: pos_integer(),
+          span: non_neg_integer() | nil,
+          at: DateTime.t(),
+          event: String.t() | nil,
+          view: module() | nil,
+          component: module() | nil,
+          duration_us: non_neg_integer() | nil,
+          error: String.t() | nil,
+          window_us: non_neg_integer(),
+          total: tally(),
+          callback: tally(),
+          tasks: %{
+            count: non_neg_integer(),
+            total_us: non_neg_integer(),
+            started: non_neg_integer()
+          },
+          follow_up: tally(),
+          inferred: tally(),
+          transactions: %{
+            count: non_neg_integer(),
+            failed: non_neg_integer(),
+            total_us: non_neg_integer()
+          },
+          noise: tally(),
+          groups: [interaction_group()],
+          groups_total: non_neg_integer(),
+          settled: boolean(),
+          overlapped: boolean(),
+          usable: boolean(),
+          reason: String.t() | nil
+        }
+
   ## Sessions
 
   @doc """
@@ -833,6 +904,49 @@ defmodule PhoenixDevToolbar.Report do
     |> Enum.sort_by(& &1.seq)
     |> matching(opts, [:callback, :event])
   end
+
+  @doc """
+  The queries one LiveView event of `target` caused, in its callback, the async
+  tasks it started, the callbacks and renders after it and the `handle_info` and
+  `handle_async` that follow; nil without such a page or event.
+
+  Options: `event:` (the event's name, its newest occurrence; default the newest
+  `handle_event`) and `quiet_ms:` (default #{@quiet_ms}). The window opens at
+  the callback's start and closes at the page's next `handle_event`, or at the
+  first silence longer than `quiet_ms` with no later query of the event's own
+  tasks. Those tasks' queries always count; queries of tasks already running, or
+  started by another event, never do. See `t:interaction/0`.
+
+      Report.latest(path: "/posts") |> Report.interaction(event: "save")
+      #=> %{total: %{count: 5, total_us: 920}, callback: %{count: 2, ...},
+      #     usable: true, reason: nil, ...}
+  """
+  @spec interaction(target(), [interaction_opt()]) :: interaction() | nil
+  def interaction(target, opts \\ []) do
+    quiet_ms = quiet_ms(Keyword.get(opts, :quiet_ms, @quiet_ms))
+    now = System.system_time(:microsecond)
+    # Liveness is read before the events: a task that ends in between has its
+    # queries in the second read, and is not reported as done without them.
+    {_sessions, events} = read(target, [])
+    alive = events |> Interaction.started_tasks() |> Enum.filter(&alive?/1) |> MapSet.new()
+    {sessions, events} = read(target, [])
+
+    Interaction.build(events, sessions,
+      event: opts[:event],
+      quiet_ms: quiet_ms,
+      now: now,
+      alive?: &MapSet.member?(alive, &1),
+      patterns: caller_patterns()
+    )
+  end
+
+  defp quiet_ms(quiet_ms) when is_integer(quiet_ms) and quiet_ms > 0, do: quiet_ms
+
+  defp quiet_ms(other),
+    do: raise(ArgumentError, "quiet_ms must be a positive integer, got: #{inspect(other)}")
+
+  # A task may run on another node (a remote task supervisor): taken as done.
+  defp alive?(pid), do: node(pid) == node() and Process.alive?(pid)
 
   @doc """
   The events the opt-in Telemetry plugin recorded for `target`, oldest first

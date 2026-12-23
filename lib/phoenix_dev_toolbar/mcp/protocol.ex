@@ -17,7 +17,8 @@ defmodule PhoenixDevToolbar.Mcp.Protocol do
   @instructions "Read-only access to what Phoenix Dev Toolbar captured in the running dev app: " <>
                   "list_pages, then page_summary, page_queries, page_callbacks, page_n_plus_one " <>
                   "and page_errors for a page, page_report for a page as Markdown, " <>
-                  "page_assigns_shape for assign sizes (the page must be open), recent_errors " <>
+                  "page_assigns_shape for assign sizes (the page must be open), " <>
+                  "page_interaction for the queries one LiveView event caused, recent_errors " <>
                   "for failures across pages (also after a change). list_pages takes since " <>
                   "(a sid, meaning after that page started, or a time) for " <>
                   "pages captured after an earlier call. To check a change: page_summary, note " <>

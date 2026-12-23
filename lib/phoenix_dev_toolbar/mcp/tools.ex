@@ -142,6 +142,24 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
         })
       ),
       tool(
+        "page_interaction",
+        "Count the queries of one click",
+        "The queries one LiveView event caused: in its callback, the async tasks it started, the renders after it and the handle_info and handle_async that follow. A number to pin as a test budget. Reads the newest handle_event of the page, or the newest named event. total is split into buckets that do not overlap: callback (run by the event's callback, certain), tasks (by the tasks it started, certain; started says how many), follow_up (in other callbacks and renders of the window, likely), inferred (no callback owns them: handle_info, handle_async; a guess, which may hold another tab's broadcast or a poll). The window ends at the page's next event or after quiet_ms without activity; the event's own task queries always count. transactions and noise are counted apart. groups lists the queries by bucket, caller and SQL. Do not pin a count as a budget when usable is false: reason says what to do. A test's count can differ: seed data, caches, job settings such as Oban inline, the dead render, and async work the test does not wait for.",
+        Map.merge(page_props(), %{
+          "event" => %{
+            "type" => "string",
+            "description" => "The LiveView event's name, e.g. save. Default: the newest event."
+          },
+          "quiet_ms" =>
+            int_prop(
+              "Silence that ends the window, in milliseconds. Raise it when a task runs long without a query before its handle_async.",
+              50,
+              10_000,
+              500
+            )
+        })
+      ),
+      tool(
         "page_n_plus_one",
         "Find N+1 queries on a page",
         "Repeated queries (same SQL from the same origin) found on a page. ran_in names the callbacks each repeated in (view, callback, event, seq, count); callers lists the distinct caller frames (the LiveView, controller or on_mount code above the Repo call) with counts, most frequent first.",
@@ -420,6 +438,17 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
     with {:ok, filters} <- filter_args(args, [:name], []),
          {:ok, kind} <- telemetry_kind_arg(args) do
       rows("events", &Report.telemetry(&1, kind ++ filters), args, opts, & &1)
+    end
+  end
+
+  defp execute("page_interaction", args, opts) do
+    with {:ok, event} <- string_arg(args, "event"),
+         {:ok, quiet_ms} <- int_arg(args, "quiet_ms", 500, 50, 10_000),
+         {:ok, sid} <- resolve(args) do
+      case Report.interaction(sid, event: event, quiet_ms: quiet_ms) do
+        nil -> {:error, no_event(sid, event)}
+        result -> {:ok, Map.merge(result, %{sid: sid, panel_url: panel_url(opts, sid)})}
+      end
     end
   end
 
@@ -1014,6 +1043,31 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
 
   defp int_got(value) when is_integer(value), do: Integer.to_string(value)
   defp int_got(value), do: kind(value)
+
+  # Why `page_interaction` has nothing to read: the page's events, newest first.
+  @event_names 10
+
+  defp no_event(sid, event) do
+    names =
+      sid
+      |> Report.callbacks(callback: "handle_event")
+      |> Enum.reverse()
+      |> Enum.map(& &1.event)
+      |> Enum.uniq()
+      |> Enum.take(@event_names)
+
+    no_event_message(names, event)
+  end
+
+  defp no_event_message([], _event),
+    do:
+      "No LiveView event is captured on this page: a curl or dead render capture has none. " <>
+        "Open the page in a browser, trigger the event, then call again."
+
+  defp no_event_message(names, event),
+    do:
+      "No #{inspect(String.slice(to_string(event), 0, 128))} event on this page. " <>
+        "Captured events: #{Enum.map_join(names, ", ", &inspect/1)}."
 
   defp no_page, do: "No page captured. " <> @no_page_hint
 
