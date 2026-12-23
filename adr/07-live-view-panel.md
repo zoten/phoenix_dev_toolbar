@@ -32,7 +32,14 @@ navigation.
   callback count and the slowest callback.
 - **Events**: a stream (500 rows) of `:callback` and `:render` events (changed keys,
   redacted values and params, pushed event names, errors, `HTTP`/`live` phase) and
-  client events, in arrival order. Reset on live navigation.
+  client events, in arrival order. Reset on live navigation. With
+  `trace_messages:` ([ADR 19](./19-message-tracing.md)), each traced `handle_info`
+  and `handle_async` is a row among them (tag, duration, query count, `skipped`,
+  crashed), and a profiler line per callback and tag (the tags count against the
+  100 keys). Its events have their own plugin id, routed to this tab
+  (`Shell.tab_id/1`). The query count is joined from a Store read made only when
+  a delivery holds messages (ADR 13); a reload of the tab orders the rows by the
+  events' time, since a message is stored after it ran.
 - **Assigns**: a snapshot of the page's newest LiveView: `Debug.socket/1` runs in a
   `start_async/3` task that also truncates (`Truncate.snapshot/1`: 100 assigns,
   sorted, each through `Truncate.preview/3`, sensitive keys redacted), so the whole
@@ -111,9 +118,12 @@ navigation.
 
 ## Open limits
 
-- `handle_info/2` and `handle_async/3` have no telemetry, so the profiler does not
-  show them. The plugin's opt-in `trace_messages:` records them
-  ([ADR 19](./19-message-tracing.md)); the tab does not list those events yet.
+- `handle_info/2` and `handle_async/3` have no telemetry: without the plugin's
+  opt-in `trace_messages:` (OTP 27+, [ADR 19](./19-message-tracing.md)) neither the
+  profiler nor the event log shows them.
+- Message rows share the event log's 500 rows: a busy page pushes callbacks out of
+  the DOM sooner. A message that reaches the open tab after later callbacks stays
+  below them until the tab reloads.
 - `Debug.live_components/1` copies every component's full assigns into our task
   every poll, and `live_view_label/1` copies the host process dictionary: only
   while the Components sub-tab is shown and visible.

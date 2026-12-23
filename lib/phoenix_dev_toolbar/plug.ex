@@ -70,6 +70,7 @@ defmodule PhoenixDevToolbar.Plug do
   | `n-plus-one` row | `data-pdt-count`, `data-pdt-callbacks` |
   | `callback` row | `data-pdt-callback`, `data-pdt-event`, `data-pdt-error` |
   | `render` row | `data-pdt-error` |
+  | `message` row (a traced `handle_info` or `handle_async`, ADR 19) | `data-pdt-callback`, `data-pdt-message` (the tag), `data-pdt-queries`, `data-pdt-error` (it crashed), `data-pdt-skipped` (messages not recorded before it) |
   | `client` row | `data-pdt-event` (the `phx:*` type) |
   | `request` row | `data-pdt-kind`, `data-pdt-method`, `data-pdt-status`, `data-pdt-error` |
   | `profile` row | `data-pdt-callback`, `data-pdt-count`, `data-pdt-total-us`, `data-pdt-max-us` |

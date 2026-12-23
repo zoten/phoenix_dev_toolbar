@@ -36,19 +36,6 @@ defmodule PhoenixDevToolbar.MessageTracerTest do
     delivered(host.pid)
   end
 
-  defp delivered(pid) do
-    case :sys.get_state(MessageTracer).session do
-      nil ->
-        :ok
-
-      session ->
-        ref = trace_mod().delivered(session, pid)
-        assert_receive {:trace_delivered, ^pid, ^ref}
-        _ = :sys.get_state(MessageTracer)
-        :ok
-    end
-  end
-
   # A LiveView that stops: its DOWN, then the tracer's own round trip for it.
   defp gone(pid) do
     ref = Process.monitor(pid)

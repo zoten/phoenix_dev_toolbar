@@ -6,6 +6,7 @@ defmodule PhoenixDevToolbar.Report.Interaction do
 
   alias PhoenixDevToolbar.Event
   alias PhoenixDevToolbar.QueryFrames
+  alias PhoenixDevToolbar.Report.Messages
   alias PhoenixDevToolbar.Session
   alias PhoenixDevToolbar.Truncate
 
@@ -69,11 +70,17 @@ defmodule PhoenixDevToolbar.Report.Interaction do
     own = MapSet.new(tasks(event))
     others = Enum.reject(handled, &(&1.seq == event.seq))
     queries = for %Event{plugin: :ecto, kind: :query} = query <- events, do: query
-    {mine, rest} = Enum.split_with(queries, &ran_by?(&1, own))
+    traced = traced(events, event, others)
+
+    {mine, rest} =
+      Enum.split_with(
+        queries,
+        &(ran_by?(&1, own) or within?(&1, traced.joined, traced.own_seqs))
+      )
 
     bounds = %{
       next: next_start(others, start, event.seq),
-      own_last: mine |> Enum.map(&start/1) |> Enum.max(fn -> nil end),
+      own_last: (mine ++ traced.own) |> Enum.map(&start/1) |> Enum.max(fn -> nil end),
       quiet_us: quiet_us,
       # The callback itself is not held to the cap: it is measured from its end.
       since: event.at
@@ -82,13 +89,15 @@ defmodule PhoenixDevToolbar.Report.Interaction do
     walked = events |> activity(event, start) |> walk(event.at, bounds)
     in_window = MapSet.new(walked.items, & &1.seq)
 
+    foreign? = foreign(event, others, events, queries)
+
     {already_running, counted_rest} =
       rest
       |> Enum.filter(&(MapSet.member?(in_window, &1.seq) or same_span?(&1, event)))
-      |> Enum.split_with(foreign(event, others, events, queries))
+      |> Enum.split_with(&(foreign?.(&1) or within?(&1, traced.joined, traced.other_seqs)))
 
     counted = Enum.sort_by(mine ++ counted_rest, & &1.seq)
-    finish = Enum.max([walked.latest | Enum.map(mine, & &1.at)])
+    finish = Enum.max([walked.latest | Enum.map(mine ++ traced.own, & &1.at)])
     quiet? = Keyword.fetch!(opts, :now) - finish >= quiet_us
 
     state = %{
@@ -101,7 +110,7 @@ defmodule PhoenixDevToolbar.Report.Interaction do
       next?: walked.closed == :next,
       running?: Enum.any?(own, Keyword.fetch!(opts, :alive?)),
       idle?: Keyword.fetch!(opts, :idle?),
-      exited?: opts |> Keyword.get(:exited, MapSet.new()) |> MapSet.member?(event.sid),
+      exited?: exited?(opts, event, traced.all, start),
       polling?: walked.closed == :cap or (not quiet? and finish - walked.since > @polling_us),
       resumed?:
         resumed?(walked, bounds.next, MapSet.size(own) > 0 or led_to_tasks?(walked, event)),
@@ -110,8 +119,47 @@ defmodule PhoenixDevToolbar.Report.Interaction do
 
     result(event, counted, events, state, Keyword.fetch!(opts, :patterns), %{
       window_us: max(finish - start, 0),
-      started: MapSet.size(own)
+      started: MapSet.size(own),
+      joined: traced.joined,
+      own_messages: traced.own_seqs
     })
+  end
+
+  # The traced messages (ADR 19): the one of each query, the `handle_async` of
+  # the event's own tasks, told by the task's ref, and those of other events'.
+  defp traced(events, event, others) do
+    messages = Messages.messages(events)
+    own = handled_by(messages, Map.get(event.data, :async_refs, []))
+    other = handled_by(messages, Enum.flat_map(others, &Map.get(&1.data, :async_refs, [])))
+
+    %{
+      all: messages,
+      joined: Messages.join(events),
+      own: own,
+      own_seqs: MapSet.new(own, & &1.seq),
+      other_seqs: MapSet.new(other, & &1.seq)
+    }
+  end
+
+  defp handled_by(messages, refs) do
+    refs = MapSet.new(refs)
+
+    Enum.filter(messages, fn %Event{data: data} ->
+      data.callback == :handle_async and MapSet.member?(refs, data.async_ref)
+    end)
+  end
+
+  defp within?(%Event{seq: seq}, joined, message_seqs) do
+    case joined do
+      %{^seq => message} -> MapSet.member?(message_seqs, message.seq)
+      _no_message -> false
+    end
+  end
+
+  # Its process is gone, or a traced message crashed since the event started.
+  defp exited?(opts, event, messages, start) do
+    opts |> Keyword.get(:exited, MapSet.new()) |> MapSet.member?(event.sid) or
+      Enum.any?(messages, &(&1.data.crashed? and start(&1) >= start))
   end
 
   # Whether a query belongs to a task that is not the event's: one already
@@ -181,7 +229,7 @@ defmodule PhoenixDevToolbar.Report.Interaction do
     |> Enum.min(fn -> nil end)
   end
 
-  # Callbacks, renders and queries of the page that started in or after the
+  # Callbacks, renders, traced messages and queries of the page that started in or after the
   # event, or ran in its span, oldest start first.
   defp activity(events, event, start) do
     events
@@ -194,6 +242,7 @@ defmodule PhoenixDevToolbar.Report.Interaction do
 
   defp activity?(%Event{plugin: :ecto, kind: :query}), do: true
   defp activity?(%Event{plugin: :live_view, kind: kind}), do: kind in [:callback, :render]
+  defp activity?(%Event{plugin: :live_view_message, kind: :message}), do: true
   defp activity?(_event), do: false
 
   # The items of the window, what closed it (`:open`, `:next`, `:cap` or
@@ -260,10 +309,11 @@ defmodule PhoenixDevToolbar.Report.Interaction do
     own = MapSet.new(tasks(event))
     {control, rows} = Enum.split_with(counted, &(QueryFrames.transaction(&1.data) != nil))
     {noise, rows} = Enum.split_with(rows, &(QueryFrames.noise(&1.data) != nil))
-    bucketed = Enum.map(rows, &{bucket(&1, event, own, owned), &1})
+    mine = %{tasks: own, messages: extra.own_messages, joined: extra.joined}
+    bucketed = Enum.map(rows, &{bucket(&1, event, mine, owned), &1})
     by_bucket = Enum.group_by(bucketed, &elem(&1, 0), &elem(&1, 1))
     tallies = Map.new(@buckets, &{&1, tally(Map.get(by_bucket, &1, []))})
-    groups = groups(bucketed, patterns)
+    groups = groups(bucketed, extra.joined, patterns)
     reason = reason(state)
 
     Map.merge(tallies, %{
@@ -292,10 +342,11 @@ defmodule PhoenixDevToolbar.Report.Interaction do
 
   # A task of the event first: while the callback runs, its task's queries
   # carry the callback's span.
-  defp bucket(query, event, own, owned) do
+  defp bucket(query, event, mine, owned) do
     cond do
-      ran_by?(query, own) -> :tasks
+      ran_by?(query, mine.tasks) -> :tasks
       same_span?(query, event) -> :callback
+      within?(query, mine.joined, mine.messages) -> :tasks
       MapSet.member?(owned, {query.sid, query.span}) -> :follow_up
       true -> :inferred
     end
@@ -309,19 +360,23 @@ defmodule PhoenixDevToolbar.Report.Interaction do
 
   defp failed?(%Event{data: data}), do: match?({:error, _}, data[:result])
 
-  defp groups(bucketed, patterns) do
+  defp groups(bucketed, joined, patterns) do
     bucketed
     |> Enum.group_by(
       fn {bucket, query} ->
-        {bucket, QueryFrames.caller(query.data[:stacktrace] || [], patterns), preview(query)}
+        {bucket, QueryFrames.caller(query.data[:stacktrace] || [], patterns), preview(query),
+         message_tag(joined[query.seq])}
       end,
       &elem(&1, 1)
     )
-    |> Enum.map(fn {{bucket, caller, sql}, queries} ->
-      Map.merge(tally(queries), %{bucket: bucket, caller: caller, sql: sql})
+    |> Enum.map(fn {{bucket, caller, sql, message}, queries} ->
+      Map.merge(tally(queries), %{bucket: bucket, caller: caller, sql: sql, message: message})
     end)
-    |> Enum.sort_by(&{-&1.count, -&1.total_us, &1.bucket, &1.sql, &1.caller})
+    |> Enum.sort_by(&{-&1.count, -&1.total_us, &1.bucket, &1.sql, &1.caller, &1.message})
   end
+
+  defp message_tag(nil), do: nil
+  defp message_tag(%Event{data: data}), do: data.message
 
   defp preview(%Event{data: %{sql: sql}}) when is_binary(sql),
     do: sql |> String.replace_invalid() |> Truncate.prefix(@sql_preview)

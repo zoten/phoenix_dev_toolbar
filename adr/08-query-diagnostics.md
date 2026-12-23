@@ -198,6 +198,10 @@ makes it noise, and then it is noise and not `transaction`, so it is counted onc
     finishing in the same gap can be merged;
   - a render's components run in their own spans.
 
+  Traced messages ([ADR 19](./19-message-tracing.md)) do not change the detector: it
+  still counts per span, so messages sharing a gap can add up to one group. `Report`
+  then lists each message with its own count in `ran_in` (ADR 13).
+
   The row tag says "in one callback (or between two callbacks)".
 - Queries run by Ecto's own tasks (parallel preloads) get a weak origin (an Enum
   frame).

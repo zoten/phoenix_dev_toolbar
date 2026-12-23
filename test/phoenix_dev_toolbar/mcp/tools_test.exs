@@ -551,7 +551,7 @@ defmodule PhoenixDevToolbar.Mcp.ToolsTest do
       %{"queries" => [row | _]} = call!("page_queries", %{"sid" => sid})
 
       assert row |> Map.keys() |> Enum.sort() ==
-               ~w(callback caller duration_us error event n_plus_one? noise origin rows seq sid source span sql sql_truncated transaction)
+               ~w(callback caller duration_us error event message n_plus_one? noise origin rows seq sid source span sql sql_truncated transaction)
 
       assert row["sql_truncated"] == false
 

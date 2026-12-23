@@ -68,6 +68,13 @@ the message is `crashed?`. A killed process sends nothing: on its `:DOWN` the
 tracer asks for `:trace.delivered/2`, and what is still open once the answer is
 in is `crashed?` too.
 
+**Readers.** `Report` and the MCP tools, the LiveView tab and the profiler show
+each message with the queries it ran: the join and its rules are in
+[ADR 13](./13-report-read-api.md), the tab in
+[ADR 07](./07-live-view-panel.md), the row attributes in
+[ADR 14](./14-standalone-panel-and-row-attributes.md). The N+1 detector still
+counts per callback span ([ADR 08](./08-query-diagnostics.md)).
+
 **Bounds.**
 
 - 50 events a second per process, the rest counted in `skipped`.
@@ -121,4 +128,5 @@ queries.
 - Twenty busy processes of one page can together pass the session's 200 events a
   second, which drops queries too (counted as dropped).
 - Reloading LiveView's own modules in a running server drops the patterns.
-- No reader shows these events yet.
+- A crash in a message shows on its entry and row, not in the errors lists or the
+  error badge.

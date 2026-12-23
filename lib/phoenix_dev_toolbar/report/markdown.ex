@@ -167,12 +167,13 @@ defmodule PhoenixDevToolbar.Report.Markdown do
   defp callback_name(c) do
     owner = c.component || c.view
     event = if c.event, do: " #{c.event}"
+    message = if c[:message], do: " #{c.message}"
     inferred = if c[:inferred], do: " (inferred)"
-    "#{if owner, do: inspect(owner) <> " "}#{c.callback}#{event}#{inferred}"
+    "#{if owner, do: inspect(owner) <> " "}#{c.callback}#{event}#{message}#{inferred}"
   end
 
-  defp query_callback(%{callback: callback, event: nil}), do: to_string(callback)
-  defp query_callback(%{callback: callback, event: event}), do: "#{callback} #{event}"
+  defp query_callback(%{callback: callback, event: event, message: message}),
+    do: [callback, event, message] |> Enum.reject(&is_nil/1) |> Enum.join(" ")
 
   defp unattributed(%{count: 0}), do: nil
 

@@ -14,10 +14,13 @@ defmodule PhoenixDevToolbar.Panels.LiveView do
   alias PhoenixDevToolbar.Inspected
   alias PhoenixDevToolbar.LiveViewAssigns
   alias PhoenixDevToolbar.Page
+  alias PhoenixDevToolbar.PageData
   alias PhoenixDevToolbar.Panel
   alias PhoenixDevToolbar.Panels.LiveView
   alias PhoenixDevToolbar.Panels.LiveViewSections
   alias PhoenixDevToolbar.Profile
+  alias PhoenixDevToolbar.QueryFrames
+  alias PhoenixDevToolbar.Report.Messages
   alias PhoenixDevToolbar.Store
   alias PhoenixDevToolbar.Truncate
 
@@ -46,6 +49,8 @@ defmodule PhoenixDevToolbar.Panels.LiveView do
   # arrived just before it: they are shown again.
   @impl Panel
   def handle_reset(events, socket) do
+    events = events |> with_queries() |> by_time()
+
     socket
     |> assign(
       profile: Profile.new(events),
@@ -61,6 +66,8 @@ defmodule PhoenixDevToolbar.Panels.LiveView do
   # The profile is folded incrementally, never rebuilt from the Store.
   @impl Panel
   def handle_events(events, socket) do
+    events = with_queries(events)
+
     socket
     |> assign(
       profile: Enum.reduce(events, socket.assigns.profile, &Profile.add(&2, &1)),
@@ -236,6 +243,46 @@ defmodule PhoenixDevToolbar.Panels.LiveView do
     |> Enum.reduce(socket, &stream_insert(&2, :lv_events, &1, limit: -@dom_limit))
   end
 
+  # A traced message's row says how many queries it ran (ADR 19). The Store is
+  # read only when a delivery holds messages, which are stored after their
+  # queries; the count travels with the row, nothing else is kept.
+  defp with_queries(events) do
+    case Messages.messages(events) do
+      [] ->
+        events
+
+      messages ->
+        counts = messages |> Enum.map(& &1.sid) |> Enum.uniq() |> query_counts()
+        Enum.map(events, &put_queries(&1, counts))
+    end
+  end
+
+  defp query_counts(sids) do
+    events = PageData.read_all(sids)
+    joined = Messages.join(events)
+
+    for %Event{plugin: :ecto, kind: :query, data: data, seq: seq} <- events,
+        QueryFrames.transaction(data) == nil,
+        %Event{} = message <- [joined[seq]],
+        reduce: %{} do
+      counts -> Map.update(counts, message.seq, 1, &(&1 + 1))
+    end
+  end
+
+  defp put_queries(%Event{plugin: :live_view_message, data: data} = event, counts),
+    do: %{event | data: Map.put(data, :queries, Map.get(counts, event.seq, 0))}
+
+  defp put_queries(event, _counts), do: event
+
+  # The tracer stores a message after later callbacks may have been: a reload
+  # puts them back in time order.
+  defp by_time(events) do
+    case Messages.messages(events) do
+      [] -> events
+      _messages -> Enum.sort_by(events, &{&1.at, &1.seq})
+    end
+  end
+
   defp dom_id(%Event{plugin: :client, data: %{n: n}}), do: "pdt-lv-client-#{n}"
   defp dom_id(%Event{seq: seq}), do: "pdt-lv-#{seq}"
 
@@ -275,7 +322,7 @@ defmodule PhoenixDevToolbar.Panels.LiveView do
          %{assigns: %{shown?: true, lv_tab: "assigns", visible?: true}} = socket,
          events
        ) do
-    case Enum.any?(events, &match?(%Event{kind: :callback}, &1)) do
+    case Enum.any?(events, &match?(%Event{kind: kind} when kind in [:callback, :message], &1)) do
       true -> throttled_snapshot(socket, wait_ms(socket.assigns.snapshot_at))
       false -> socket
     end

@@ -16,7 +16,8 @@ defmodule PhoenixDevToolbar.Plugins.LiveView do
       message's tag only (an atom, a tuple's first atom, a broadcast's `event`),
       never its content or the assigns. It needs OTP 27+ (a trace session of the
       toolbar's own, never the global tracer): on OTP 26 one line is logged and
-      nothing changes. A traced LiveView pays a few microseconds per message. At
+      nothing changes. The tab, `PhoenixDevToolbar.Report` and the MCP tools then
+      list each message with its queries. A traced LiveView pays a few microseconds per message. At
       most 20 LiveViews are traced, and 50 messages a second of each recorded.
 
           config :phoenix_dev_toolbar,

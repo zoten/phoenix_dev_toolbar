@@ -47,6 +47,8 @@ Application.put_env(:phoenix_dev_toolbar, :label, fn conn -> conn.assigns[:demo_
 
 Application.put_env(:phoenix_dev_toolbar, :plugins, [
   :defaults,
+  # handle_info and handle_async timed (OTP 27+, ADR 19).
+  {PhoenixDevToolbar.Plugins.LiveView, trace_messages: true},
   {PdtExamples.Oban, queues: :all},
   Demo.FlakyPlugin,
   PhoenixDevToolbar.Plugins.Cluster,

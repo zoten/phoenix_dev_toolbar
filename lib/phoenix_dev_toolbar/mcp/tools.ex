@@ -96,7 +96,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       tool(
         "page_queries",
         "List a page's Ecto queries",
-        "The Ecto queries run for a page, with SQL, timings, origin (the Repo call site), caller (the LiveView, controller or on_mount frame that led to it; needs the repo's stacktrace: true), and the callback and event they ran in (span is the callback's seq group, as in page_callbacks; callback is request for a query outside any LiveView callback). noise tags framework queries (check_repo_status: Phoenix.Ecto.CheckRepoStatus), which page_summary leaves out of its counts. transaction marks begin, commit and rollback statements: kept in rows, left out of page_summary's counts and of groups. Rows are compact by default (no params, times, stacktrace or timestamp; sql cut to 160 bytes, sql_truncated says when): pass verbose: true for full rows. Filter with callback (e.g. handle_event, request), event, span, seq_from and seq_to (inclusive); total counts the filtered rows. group_by (caller, origin, callback or sql) returns groups instead of rows: each with key, count, total_us, n_plus_one and the first query's sql, most queries first (noise left out); limit applies to groups, total counts groups and queries_total the queries grouped. verbose does not apply to groups, and sort is checked then ignored. Use it to see where the queries of one click go: group_by caller with event, then read the rows of one group with verbose.",
+        "The Ecto queries run for a page, with SQL, timings, origin (the Repo call site), caller (the LiveView, controller or on_mount frame that led to it; needs the repo's stacktrace: true), and the callback and event they ran in (span is the callback's seq group, as in page_callbacks; callback is request for a query outside any LiveView callback). With the LiveView plugin's trace_messages: true (OTP 27+), a query run by a handle_info or handle_async has callback handle_info or handle_async and message, the message's tag (null otherwise). noise tags framework queries (check_repo_status: Phoenix.Ecto.CheckRepoStatus), which page_summary leaves out of its counts. transaction marks begin, commit and rollback statements: kept in rows, left out of page_summary's counts and of groups. Rows are compact by default (no params, times, stacktrace or timestamp; sql cut to 160 bytes, sql_truncated says when): pass verbose: true for full rows. Filter with callback (e.g. handle_event, request), event, span, seq_from and seq_to (inclusive); total counts the filtered rows. group_by (caller, origin, callback or sql) returns groups instead of rows: each with key, count, total_us, n_plus_one and the first query's sql, most queries first (noise left out); limit applies to groups, total counts groups and queries_total the queries grouped. verbose does not apply to groups, and sort is checked then ignored. Use it to see where the queries of one click go: group_by caller with event, then read the rows of one group with verbose.",
         Map.merge(page_props(), %{
           "limit" => int_prop("Maximum queries to return.", 1, 200, 50),
           "offset" => offset_prop(),
@@ -129,7 +129,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       tool(
         "page_callbacks",
         "List a page's LiveView callbacks",
-        "The LiveView and LiveComponent callbacks of a page (mount, handle_event, ...) with timings and assigns changes. Filter with callback (e.g. handle_event) and event. inferred: true entries stand for handle_info (or async task) queries no callback owns: their duration_us is null, never 0, so sum with a default; sort: \"slowest\" puts them last.",
+        "The LiveView and LiveComponent callbacks of a page (mount, handle_event, ...) with timings and assigns changes. Filter with callback (e.g. handle_event, handle_info) and event. With the LiveView plugin's trace_messages: true (OTP 27+), every traced handle_info and handle_async is an entry too: inferred false, its duration_us, its queries, message (the tag only: an atom, a tuple's first atom, a broadcast's event, or the handle_async key) and error crashed when it crashed. inferred: true entries stand for the queries neither a callback nor a traced message owns (without tracing, all handle_info and handle_async; with it, async tasks and messages not recorded): their duration_us is null, never 0, so sum with a default; sort: \"slowest\" puts them last.",
         Map.merge(page_props(), %{
           "limit" => int_prop("Maximum callbacks to return.", 1, 200, 50),
           "offset" => offset_prop(),
@@ -144,7 +144,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       tool(
         "page_interaction",
         "Count the queries of one click",
-        "Trigger the event once in a browser, keep the page open, wait a second, call this; when usable is false, do what reason says. Counts the queries one LiveView event caused, a number to pin as a test budget: the newest handle_event of the page, or the newest named event. total is split into buckets that do not overlap: callback (run by the event's callback; certain except for a detached process of an earlier event that had not queried yet), tasks (by the async tasks it started, certain; started says how many), follow_up (in other callbacks and renders of the window, likely), inferred (no callback owns them: handle_info, handle_async; a guess, which may hold another tab's broadcast or a poll). The window ends at the page's next event or after quiet_ms without activity; the event's own task queries always count. transactions and noise are counted apart. groups lists the queries by bucket, caller and SQL. An unusable result still has its numbers: do not pin them. A test's count can differ: seed data, caches, job settings such as Oban inline, the dead render, and async work the test does not wait for. What stays invisible even when usable: a detached Task.start or spawn that has not queried yet, a start_async replaced by the same key, a timer (Process.send_after) that has not fired, processes without $callers.",
+        "Trigger the event once in a browser, keep the page open, wait a second, call this; when usable is false, do what reason says. Counts the queries one LiveView event caused, a number to pin as a test budget: the newest handle_event of the page, or the newest named event. total is split into buckets that do not overlap: callback (run by the event's callback; certain except for a detached process of an earlier event that had not queried yet), tasks (by the async tasks it started, certain; started says how many; with the LiveView plugin's trace_messages: true also in the handle_async of those tasks), follow_up (in other callbacks and renders of the window, likely), inferred (no callback owns them: handle_info, and handle_async without tracing; a guess, which may hold another tab's broadcast or a poll). Tracing (trace_messages: true, OTP 27+) also names the message of each group, and a message without a query keeps the window open. The window ends at the page's next event or after quiet_ms without activity; the event's own task queries always count. transactions and noise are counted apart. groups lists the queries by bucket, caller and SQL. An unusable result still has its numbers: do not pin them. A test's count can differ: seed data, caches, job settings such as Oban inline, the dead render, and async work the test does not wait for. What stays invisible even when usable: a detached Task.start or spawn that has not queried yet, a start_async replaced by the same key, a timer (Process.send_after) that has not fired, processes without $callers.",
         Map.merge(page_props(), %{
           "event" => %{
             "type" => "string",
@@ -162,7 +162,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       tool(
         "page_n_plus_one",
         "Find N+1 queries on a page",
-        "Repeated queries (same SQL from the same origin) found on a page. ran_in names the callbacks each repeated in (view, callback, event, seq, count); callers lists the distinct caller frames (the LiveView, controller or on_mount code above the Repo call) with counts, most frequent first.",
+        "Repeated queries (same SQL from the same origin) found on a page. ran_in names the callbacks and traced messages each repeated in (view, callback, event, message, seq, count); callers lists the distinct caller frames (the LiveView, controller or on_mount code above the Repo call) with counts, most frequent first.",
         page_props()
       ),
       tool(
@@ -770,7 +770,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
     end
   end
 
-  @compact_keys ~w(seq sid span callback event origin caller duration_us rows source n_plus_one? noise transaction error)a
+  @compact_keys ~w(seq sid span callback message event origin caller duration_us rows source n_plus_one? noise transaction error)a
   @sql_preview 160
 
   defp compact(row, true), do: row

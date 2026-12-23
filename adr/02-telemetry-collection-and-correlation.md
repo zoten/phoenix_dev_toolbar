@@ -146,7 +146,9 @@ public plugin behaviour, ADR 05):
   `{:error, message}`), the four timings in microseconds, the origin stacktrace without
   Ecto, DBConnection and repo frames, `caller?` for queries from `$callers` children and
   `pids`, the emitting process followed by its `$callers` (at most 5 in all), which tells
-  the queries of one task apart (ADR 13).
+  the queries of one task apart, and `live_async?`, whether that process is a
+  `start_async` or `assign_async` task (its `$initial_call`), which keeps its queries
+  out of traced messages (ADR 13).
 - `LiveView`: `mount`, `handle_params`, `handle_event` and `live_component` `handle_event`
   and `update`, `:stop` and `:exception`, as `:callback` events: view, component, cid and
   id, `connected?`, `nested?`, event name (128 bytes), params (`handle_event` and

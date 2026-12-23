@@ -402,4 +402,77 @@ defmodule PhoenixDevToolbar.Report.InteractionTest do
       assert %{usable: true} = build(events, sessions: [session(trimmed: 5)])
     end
   end
+
+  # `at` and `us` in milliseconds, as for the other events.
+  describe "traced messages (ADR 19)" do
+    defp message(seq, at, opts) do
+      data = %{
+        callback: Keyword.get(opts, :callback, :handle_info),
+        message: Keyword.get(opts, :message, ":tick"),
+        pid: @lv,
+        component: nil,
+        async_ref: Keyword.get(opts, :ref),
+        crashed?: Keyword.get(opts, :crashed?, false),
+        skipped: 0
+      }
+
+      event(seq, :live_view_message, :message, data, at, opts)
+    end
+
+    defp with_refs(event, refs), do: put_in(event.data[:async_refs], refs)
+
+    test "a message without a query keeps the window open" do
+      events = [
+        callback(1, 1000),
+        message(2, 1400, us: 30),
+        query(3, 1800, span: 90),
+        message(4, 1810, us: 20, message: ":late")
+      ]
+
+      assert counts(build(events)).inferred == 1
+      assert [%{message: ":late"}] = build(events).groups
+    end
+
+    test "the handle_async of an own task is in tasks, past the quiet gap too" do
+      events = [
+        callback(1, 1000, async: [@task]) |> with_refs([:ref]),
+        query(2, 1005, us: 1, pids: [@task, @lv], caller?: true, span: 1),
+        query(4, 5000, span: 90),
+        message(5, 5010, us: 20, callback: :handle_async, ref: :ref, message: ":load")
+      ]
+
+      result = build(events)
+
+      assert counts(result) == %{total: 2, callback: 0, tasks: 2, follow_up: 0, inferred: 0}
+
+      assert Enum.sort(Enum.map(result.groups, &{&1.bucket, &1.message})) ==
+               [{:tasks, nil}, {:tasks, ":load"}]
+    end
+
+    test "the handle_async of an earlier event's task never counts" do
+      events = [
+        callback(1, 100, event: "old", async: [@task]) |> with_refs([:old]),
+        callback(2, 1000, running: [@task]),
+        query(3, 1105, span: 90),
+        message(4, 1110, us: 10, callback: :handle_async, ref: :old)
+      ]
+
+      result = build(events)
+
+      assert result.total.count == 0
+      refute result.usable
+    end
+
+    test "a crashed message after the event makes it unusable" do
+      events = [callback(1, 1000), message(2, 1100, crashed?: true)]
+
+      assert %{usable: false, reason: "The LiveView has exited" <> _} = build(events)
+    end
+
+    test "a crash before the event does not" do
+      events = [message(1, 100, crashed?: true), callback(2, 1000)]
+
+      assert %{usable: true} = build(events)
+    end
+  end
 end

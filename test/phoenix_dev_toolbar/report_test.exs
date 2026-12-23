@@ -1002,12 +1002,12 @@ defmodule PhoenixDevToolbar.ReportTest do
              } = Report.summary(root.sid)
 
       assert Map.keys(brief) |> Enum.sort() ==
-               ~w(callback caller duration_us error n_plus_one? origin rows seq sid source)a
+               ~w(callback caller duration_us error message n_plus_one? origin rows seq sid source)a
 
       assert brief.origin == "lib/app.ex:10: App.list/0"
 
       assert Map.keys(cb_brief) |> Enum.sort() ==
-               ~w(callback component duration_us error event inferred origin queries query_us seq sid view)a
+               ~w(callback component duration_us error event inferred message origin queries query_us seq sid view)a
 
       assert Map.keys(err_brief) |> Enum.sort() == ~w(message origin seq sid source)a
       assert err_brief.message == "boom"
@@ -1232,6 +1232,27 @@ defmodule PhoenixDevToolbar.ReportTest do
   end
 
   describe "compare/3" do
+    test "warns when only one side has traced messages" do
+      before = session(:live_view, path: "/posts")
+      after_ = session(:live_view, path: "/posts")
+
+      :ok =
+        insert(after_, :live_view_message, :message, %{
+          callback: :handle_info,
+          message: ":tick",
+          pid: self(),
+          component: nil,
+          crashed?: false,
+          skipped: 0
+        })
+
+      comparison = Report.compare(before.sid, after_.sid)
+
+      assert comparison.warning =~ "only one side has traced messages"
+      refute Map.has_key?(comparison.after, :messages)
+      assert comparison.callbacks.delta.count == 1
+    end
+
     @n1 "SELECT * FROM posts WHERE user_id = ?"
 
     defp page(path, started_at, fun) do

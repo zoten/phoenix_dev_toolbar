@@ -54,6 +54,7 @@ defmodule PhoenixDevToolbar.Report do
   alias PhoenixDevToolbar.Report.Idle
   alias PhoenixDevToolbar.Report.Interaction
   alias PhoenixDevToolbar.Report.Markdown
+  alias PhoenixDevToolbar.Report.Messages
   alias PhoenixDevToolbar.Session
   alias PhoenixDevToolbar.Store
   alias PhoenixDevToolbar.Truncate
@@ -71,6 +72,7 @@ defmodule PhoenixDevToolbar.Report do
     :seq,
     :sid,
     :callback,
+    :message,
     :origin,
     :caller,
     :duration_us,
@@ -86,6 +88,7 @@ defmodule PhoenixDevToolbar.Report do
     :component,
     :callback,
     :event,
+    :message,
     :inferred,
     :origin,
     :duration_us,
@@ -134,7 +137,11 @@ defmodule PhoenixDevToolbar.Report do
   `callback` and `event`: a LiveView or LiveComponent callback, `:render`,
   `:handle_info` or `:async` for a LiveView query no callback owns (as the
   inferred entries of `callbacks/2`), `:request` for a request query outside
-  any LiveView callback (the plug pipeline, a controller). `owner` is the
+  any LiveView callback (the plug pipeline, a controller). `message` is the tag
+  of the traced message the query ran in, and `callback` is then
+  `:handle_info` or `:handle_async` (see `t:callback/0`); nil otherwise. A
+  traced message has no `span` of its own: the query keeps the span of the gap
+  between two callbacks. `owner` is the
   LiveComponent or LiveView module of that callback (nil outside any LiveView);
   `dead_render?` is true for a callback of the request's own render (the
   disconnected mount), false for the connected LiveView session.
@@ -168,6 +175,7 @@ defmodule PhoenixDevToolbar.Report do
           origin: String.t() | nil,
           caller: String.t() | nil,
           callback: atom(),
+          message: String.t() | nil,
           event: String.t() | nil,
           owner: String.t() | nil,
           dead_render?: boolean(),
@@ -194,13 +202,29 @@ defmodule PhoenixDevToolbar.Report do
   count the queries run in it, its tasks included, transaction statements not. `changes` is the assigns
   diff it produced (see `t:PhoenixDevToolbar.Truncate.changes/0`).
 
-  LiveView emits no telemetry for `handle_info`, so `inferred: true` entries
-  stand for it: the queries of a LiveView span no callback owns, split where two
-  consecutive queries are more than 100 ms apart. Queries run by the LiveView
-  process are `callback: :handle_info` (also PubSub reloads); queries run by a
-  task (`assign_async`, `start_async`, `Task.start`) are `callback: :async`.
-  They have no duration, event, params or changes, and `origin` is the origin
-  of the first query (see `t:query/0`; nil on real callbacks). Several
+  LiveView emits no telemetry for `handle_info` and `handle_async`. With
+  `trace_messages: true` of the LiveView plugin (OTP 27+, ADR 19), each traced
+  message is an entry: `callback: :handle_info` or `:handle_async`, `inferred:
+  false`, its `duration_us` (the callback alone, not the render after it), the
+  queries it ran (a `Task.async` it awaited included, those of `start_async`
+  and `assign_async` tasks never), `message`
+  (the tag only: `":tick"`, `"{:saved, ...}"`, a broadcast's event, `"other"`,
+  or the `handle_async` key) and `error: "crashed"` when it crashed the
+  process. It has no `span`, `event`, `params` or `changes`; entries are then
+  ordered by time (`at`, the end of each). `message` is nil on every other
+  entry.
+
+  `inferred: true` entries stand for the queries of a LiveView span that
+  neither a callback nor a traced message owns, split where two consecutive
+  queries are more than 100 ms apart. They are all `handle_info` and
+  `handle_async` show up as without tracing (the option off, OTP 26); with it,
+  they still appear for the queries of async tasks and of deeper task chains,
+  and for messages not recorded (over 50 a second or 20 LiveViews, handled
+  before the tracer took the LiveView in, or still running). Queries run by the
+  LiveView process are `callback: :handle_info` (also PubSub reloads); queries
+  run by a task (`assign_async`, `start_async`, `Task.start`) are `callback:
+  :async`. They have no duration, event, params or changes, and `origin` is the
+  origin of the first query (see `t:query/0`; nil on real callbacks). Several
   `handle_info` within 100 ms in one span merge into one entry; one that runs no
   query is invisible. Their `duration_us` is nil, never 0: sum or sort with
   `duration_us || 0` (the MCP `sort: "slowest"` puts them last).
@@ -217,6 +241,7 @@ defmodule PhoenixDevToolbar.Report do
           component: module() | nil,
           id: String.t() | nil,
           event: String.t() | nil,
+          message: String.t() | nil,
           origin: String.t() | nil,
           params: String.t() | nil,
           changes: PhoenixDevToolbar.Truncate.changes() | nil,
@@ -228,8 +253,10 @@ defmodule PhoenixDevToolbar.Report do
   @typedoc """
   A repeated query: the same SQL from the same origin run `count` times in one
   callback, in `callbacks` callbacks so far. `ran_in` names those callbacks
-  (the last 10, newest first; `callback` and `event` as on `t:query/0`, `seq`
-  the callback's own, nil for an inferred one, `count` the repetitions in it).
+  (the last 10, newest first; `callback`, `event` and `message` as on
+  `t:query/0`, `seq` the callback's or traced message's own, nil for an inferred
+  one, `count` the repetitions in it; repetitions are counted per callback span,
+  which several messages can share: each is then listed with its own `count`).
   `callers` are the distinct `caller` frames of its repetitions in those
   callbacks, most frequent first (at most #{@n_plus_one_callers}): the code
   that led to the repeated call, where `origin` is the Repo call site.
@@ -253,6 +280,7 @@ defmodule PhoenixDevToolbar.Report do
           component: module() | nil,
           callback: atom(),
           event: String.t() | nil,
+          message: String.t() | nil,
           count: pos_integer()
         }
 
@@ -273,6 +301,7 @@ defmodule PhoenixDevToolbar.Report do
           seq: pos_integer(),
           sid: sid(),
           callback: atom(),
+          message: String.t() | nil,
           origin: String.t() | nil,
           caller: String.t() | nil,
           duration_us: non_neg_integer() | nil,
@@ -290,6 +319,7 @@ defmodule PhoenixDevToolbar.Report do
           component: module() | nil,
           callback: atom(),
           event: String.t() | nil,
+          message: String.t() | nil,
           inferred: boolean(),
           origin: String.t() | nil,
           duration_us: non_neg_integer() | nil,
@@ -446,9 +476,10 @@ defmodule PhoenixDevToolbar.Report do
   `queries` leaves out framework noise (see `t:query/0`), counted apart in
   `queries.noise`, and transaction statements, counted apart in
   `queries.transactions` (see `t:query/0`), whose `failed` is not in
-  `queries.failed`: a failed `commit` means the write was lost. `callbacks` counts real callbacks only. `unattributed` counts the queries of
-  LiveView sessions that no callback or render owns (usually `handle_info` or
-  PubSub reloads), with its top #{@unattributed_origins} `origins` by time.
+  `queries.failed`: a failed `commit` means the write was lost. `callbacks` counts real callbacks and traced messages (`messages` of them, ADR 19), no
+  inferred entry. `unattributed` counts the queries of
+  LiveView sessions that no callback, render or traced message owns (usually
+  `handle_info` or PubSub reloads without tracing), with its top #{@unattributed_origins} `origins` by time.
   `callbacks.heaviest` is the real callback with the most counted (noise free)
   queries (tie: more query time), nil when none ran a query. `telemetry`
   counts the events of the opt-in Telemetry plugin (ADR 18), zero when it is
@@ -480,6 +511,7 @@ defmodule PhoenixDevToolbar.Report do
           },
           callbacks: %{
             count: non_neg_integer(),
+            messages: non_neg_integer(),
             total_us: non_neg_integer(),
             slowest: [callback_brief() | callback()],
             heaviest: heaviest_callback() | nil
@@ -516,8 +548,9 @@ defmodule PhoenixDevToolbar.Report do
   Each list holds distinct keys, at most #{@compare_cap}; `fixed_total` and
   `new_total` count them all. An error carries `count`, its occurrences.
   `before` and `after` say which `kind` and `sids` were read; a `warning`
-  is present when the two differ in kind, session count or path, or when
-  either side lost events (`dropped`, `trimmed`).
+  is present when the two differ in kind, session count or path, when either
+  side lost events (`dropped`, `trimmed`), or when only one has traced
+  messages (ADR 19).
   """
   @type comparison :: %{
           required(:before) => compared_side(),
@@ -555,13 +588,15 @@ defmodule PhoenixDevToolbar.Report do
   @type interaction_opt :: {:event, String.t()} | {:quiet_ms, pos_integer()}
 
   @typedoc """
-  One group of `t:interaction/0`'s queries: the same bucket, caller and SQL
-  (cut to #{@sql_preview} bytes).
+  One group of `t:interaction/0`'s queries: the same bucket, caller, SQL
+  (cut to #{@sql_preview} bytes) and traced `message` (nil for a query of no
+  traced message).
   """
   @type interaction_group :: %{
           bucket: :callback | :tasks | :follow_up | :inferred,
           caller: String.t() | nil,
           sql: String.t() | nil,
+          message: String.t() | nil,
           count: pos_integer(),
           total_us: non_neg_integer()
         }
@@ -575,10 +610,13 @@ defmodule PhoenixDevToolbar.Report do
   `total` is split into four buckets that do not overlap: `callback` (run by
   the callback itself: certain, except for a detached process of an earlier
   event that had not queried yet), `tasks` (run by the async tasks it started,
-  `started` of them: certain), `follow_up` (owned by another callback or render
-  of the window: likely) and `inferred` (owned by none, such as `handle_info`
-  and `handle_async`: a guess, which may hold another tab's broadcast or a
-  poll). Transaction statements and framework noise are in none of them,
+  `started` of them, and with traced messages in the `handle_async` of those
+  tasks: certain), `follow_up` (owned by another callback or render
+  of the window: likely) and `inferred` (owned by none, such as `handle_info`,
+  and `handle_async` without tracing: a guess, which may hold another tab's
+  broadcast or a poll). With `trace_messages: true` (ADR 19) each group names
+  its message, the event's own `handle_async` moves from `inferred` to `tasks`,
+  and a message without a query keeps the window open. Transaction statements and framework noise are in none of them,
   counted in `transactions` and `noise`. `groups` lists the counted queries,
   most first, at most 50 of `groups_total`.
 
@@ -679,8 +717,9 @@ defmodule PhoenixDevToolbar.Report do
           events |> queries_of(owners, places, threshold(opts)) |> transactions()
 
         {noise, queries} = noise(rows)
-        callbacks = callbacks_of(events)
-        orphans = orphans_of(events, sessions)
+        joined = places.joined
+        callbacks = callbacks_of(events, sessions, joined)
+        orphans = orphans_of(events, sessions, joined)
         renders = for %Event{plugin: :live_view, kind: :render} = event <- events, do: event
         brief = brief_fun(Keyword.get(opts, :verbose, false))
 
@@ -704,9 +743,10 @@ defmodule PhoenixDevToolbar.Report do
           unattributed: unattributed(orphans, owners),
           callbacks: %{
             count: length(callbacks),
+            messages: Enum.count(callbacks, &(&1.message != nil)),
             total_us: total(callbacks),
             slowest: callbacks |> slowest() |> Enum.map(&brief.(&1, @callback_brief)),
-            heaviest: heaviest(callbacks, queries, brief)
+            heaviest: heaviest(callbacks, queries, joined, brief)
           },
           renders: %{count: length(renders), total_us: total(renders)},
           telemetry: telemetry_summary(events),
@@ -788,7 +828,7 @@ defmodule PhoenixDevToolbar.Report do
 
   `by` is `:caller` or `:origin` (the query's frame, nil groups as `nil`),
   `:callback` (the owning LiveView or LiveComponent, the callback name and the
-  event when there is one, such as `"DemoWeb.PageLive handle_event \"withdraw\""`,
+  event or traced message when there is one, such as `"DemoWeb.PageLive handle_event \"withdraw\""`,
   so two clicks, two views and two components stay apart; the request's own
   render adds `(dead render)`, so it stays apart from the connected mount) or `:sql` (the SQL cut
   to #{@sql_preview} bytes). Options are those of `queries/2`, filters
@@ -827,28 +867,31 @@ defmodule PhoenixDevToolbar.Report do
   defp group_key(query, :callback) do
     owner = if query.owner, do: query.owner <> " "
     event = if query.event, do: " " <> inspect(query.event)
+    message = if query.message, do: " " <> query.message
     dead = if query.dead_render?, do: " (dead render)"
-    "#{owner}#{query.callback}#{event}#{dead}"
+    "#{owner}#{query.callback}#{event}#{message}#{dead}"
   end
 
   defp sql_preview(%{sql: nil}), do: nil
   defp sql_preview(%{sql: sql}), do: Truncate.prefix(sql, @sql_preview)
 
-  # The real callback with the most queries (tie: more query time), with the
-  # top callers of the queries that ran in its {sid, span}.
-  defp heaviest(callbacks, queries, brief) do
+  # The callback or traced message with the most queries (tie: more query
+  # time), with the top callers of its queries.
+  defp heaviest(callbacks, queries, joined, brief) do
     callbacks
-    |> Enum.map(&{&1, noise_free_queries(&1, queries)})
+    |> Enum.map(&{&1, noise_free_queries(&1, queries, joined)})
     |> Enum.filter(fn {_callback, own} -> own != [] end)
     |> Enum.max_by(fn {_callback, own} -> {length(own), total(own)} end, fn -> nil end)
     |> heaviest_item(brief)
   end
 
-  # The counted (noise free) queries of a callback's {sid, span}: the pick and
-  # `by_caller` read the same rows.
-  defp noise_free_queries(callback, queries) do
-    Enum.filter(queries, &(&1.sid == callback.sid and &1.span == callback.span))
-  end
+  # The counted (noise free) queries of a callback's {sid, span}, or of a traced
+  # message: the pick and `by_caller` read the same rows.
+  defp noise_free_queries(%{message: nil} = callback, queries, _joined),
+    do: Enum.filter(queries, &(&1.sid == callback.sid and &1.span == callback.span))
+
+  defp noise_free_queries(%{seq: seq}, queries, joined),
+    do: Enum.filter(queries, &match?(%{seq: ^seq}, joined[&1.seq]))
 
   defp heaviest_item(nil, _brief), do: nil
 
@@ -898,7 +941,8 @@ defmodule PhoenixDevToolbar.Report do
   end
 
   @doc """
-  Every LiveView and LiveComponent callback of `target`, oldest first.
+  Every LiveView and LiveComponent callback of `target`, oldest first, with its
+  traced messages and inferred entries (see `t:callback/0`).
   Options: `children:`, and the filters `callback:` and `event:` (as on
   `queries/2`).
   """
@@ -906,8 +950,10 @@ defmodule PhoenixDevToolbar.Report do
   def callbacks(target, opts \\ []) do
     {sessions, events} = read(target, opts)
 
-    (callbacks_of(events) ++ inferred_of(events, sessions))
-    |> Enum.sort_by(& &1.seq)
+    joined = Messages.join(events)
+
+    (callbacks_of(events, sessions, joined) ++ inferred_of(events, sessions, joined))
+    |> in_order(Messages.messages(events))
     |> matching(opts, [:callback, :event])
   end
 
@@ -1069,6 +1115,13 @@ defmodule PhoenixDevToolbar.Report do
     |> Map.put(:page_sid, PageLookup.root(error.sid))
   end
 
+  # The tracer stores a message after the callbacks that followed it may have
+  # been: by time then, by seq without messages.
+  defp in_order(entries, []), do: Enum.sort_by(entries, & &1.seq)
+
+  defp in_order(entries, _messages),
+    do: Enum.sort_by(entries, &{DateTime.to_unix(&1.at, :microsecond), &1.seq})
+
   ## Reading the Store
 
   defp all_sessions do
@@ -1215,6 +1268,7 @@ defmodule PhoenixDevToolbar.Report do
         origin: origin(event, owners),
         caller: QueryFrames.caller(stacktrace, places.patterns),
         callback: place.callback,
+        message: place.message,
         event: place.event,
         owner: module_name(place.component || place.view),
         dead_render?: dead_render?(places, event.sid, place),
@@ -1260,6 +1314,7 @@ defmodule PhoenixDevToolbar.Report do
             component: data[:component],
             callback: if(kind == :render, do: :render, else: data[:callback]),
             event: data[:event],
+            message: nil,
             kind: kind
           })
       end
@@ -1271,12 +1326,31 @@ defmodule PhoenixDevToolbar.Report do
     %{
       spans: Map.merge(owned, callbacks),
       sessions: Map.new(sessions, &{&1.sid, {&1.kind, &1.view}}),
+      joined: Messages.join(events),
       patterns: caller_patterns()
     }
   end
 
-  defp place(%Event{sid: sid, span: span, data: data}, places),
-    do: place_of(sid, span, data[:caller?] == true, places)
+  # Where a query ran: its traced message, else its span's owner.
+  defp place(%Event{sid: sid, span: span, seq: seq, data: data}, %{joined: joined} = places) do
+    case joined do
+      %{^seq => message} -> message_place(message, places)
+      _no_message -> place_of(sid, span, data[:caller?] == true, places)
+    end
+  end
+
+  defp message_place(%Event{sid: sid, seq: seq, data: data}, %{sessions: sessions}) do
+    {_kind, view} = Map.get(sessions, sid, {:live_view, nil})
+
+    %{
+      seq: seq,
+      view: view,
+      component: data[:component],
+      callback: data.callback,
+      event: nil,
+      message: data.message
+    }
+  end
 
   defp place_of(sid, span, caller?, %{spans: spans, sessions: sessions}) do
     case spans do
@@ -1286,10 +1360,12 @@ defmodule PhoenixDevToolbar.Report do
   end
 
   defp unowned({:live_view, view}, caller?),
-    do: %{seq: nil, view: view, component: nil, callback: inferred_callback(caller?), event: nil}
+    do: unowned_place(view, inferred_callback(caller?))
 
-  defp unowned(_request, _caller?),
-    do: %{seq: nil, view: nil, component: nil, callback: :request, event: nil}
+  defp unowned(_request, _caller?), do: unowned_place(nil, :request)
+
+  defp unowned_place(view, callback),
+    do: %{seq: nil, view: view, component: nil, callback: callback, event: nil, message: nil}
 
   # The seqs the Ecto tab tags N+1: the same fold, Clear markers included.
   defp flagged(events, threshold) do
@@ -1329,24 +1405,56 @@ defmodule PhoenixDevToolbar.Report do
     Enum.map(groups, fn group ->
       group
       |> Map.take([:sql, :origin, :count, :callbacks, :sids])
-      |> Map.put(:ran_in, Enum.map(group.spans, &ran_in(&1, places)))
+      |> Map.put(:ran_in, ran_in(group.spans, Map.get(by_key, group.key, []), places))
       |> Map.put(:callers, callers(group, Map.get(by_key, group.key, []), places.patterns))
     end)
   end
 
-  defp ran_in(%{sid: sid, span: span, caller?: caller?, count: count}, places) do
-    place = place_of(sid, span, caller?, places)
+  @ran_in 10
 
-    %{
-      sid: sid,
-      span: span,
-      seq: place.seq,
-      view: place.view,
-      component: place.component,
-      callback: place.callback,
-      event: place.event,
-      count: count
-    }
+  # One entry per callback span, or per traced message of a span: several
+  # messages can share the span the detector counted in.
+  defp ran_in(spans, queries, places) do
+    by_span = Enum.group_by(queries, &{&1.sid, &1.span})
+
+    spans
+    |> Enum.flat_map(fn %{sid: sid, span: span} = entry ->
+      ran_in_span(entry, Map.get(by_span, {sid, span}, []), places)
+    end)
+    |> Enum.take(@ran_in)
+  end
+
+  defp ran_in_span(entry, queries, %{joined: joined} = places) do
+    {traced, rest} = Enum.split_with(queries, &is_map_key(joined, &1.seq))
+
+    case traced do
+      [] -> [ran_in_entry(entry, places)]
+      _messages -> ran_in_messages(traced, entry, places) ++ ran_in_rest(rest, entry, places)
+    end
+  end
+
+  # Newest message first, as the spans are.
+  defp ran_in_messages(queries, %{sid: sid, span: span}, %{joined: joined} = places) do
+    queries
+    |> Enum.group_by(&joined[&1.seq])
+    |> Enum.sort_by(fn {message, _queries} -> -message.seq end)
+    |> Enum.map(fn {message, own} ->
+      message
+      |> message_place(places)
+      |> Map.merge(%{sid: sid, span: span, count: length(own)})
+    end)
+  end
+
+  defp ran_in_rest([], _entry, _places), do: []
+
+  defp ran_in_rest(rest, entry, places),
+    do: [ran_in_entry(%{entry | count: length(rest)}, places)]
+
+  defp ran_in_entry(%{sid: sid, span: span, caller?: caller?, count: count}, places) do
+    sid
+    |> place_of(span, caller?, places)
+    |> Map.take([:seq, :view, :component, :callback, :event, :message])
+    |> Map.merge(%{sid: sid, span: span, count: count})
   end
 
   # The caller frames of the group's repetitions, in the spans it repeated in.
@@ -1363,7 +1471,11 @@ defmodule PhoenixDevToolbar.Report do
     |> Enum.map(fn {frame, count} -> %{frame: frame, count: count} end)
   end
 
-  defp callbacks_of(events) do
+  # The real callbacks and the traced messages.
+  defp callbacks_of(events, sessions, joined),
+    do: real_callbacks_of(events) ++ messages_of(events, sessions, joined)
+
+  defp real_callbacks_of(events) do
     db = query_time_by_span(events)
 
     for %Event{plugin: :live_view, kind: :callback, data: data} = event <- events do
@@ -1382,6 +1494,7 @@ defmodule PhoenixDevToolbar.Report do
         inferred: false,
         origin: nil,
         event: data[:event],
+        message: nil,
         params: data[:params],
         changes: data[:changes],
         queries: queries,
@@ -1391,8 +1504,46 @@ defmodule PhoenixDevToolbar.Report do
     end
   end
 
-  # Queries of LiveView sessions whose {sid, span} no callback or render owns.
-  defp orphans_of(events, sessions) do
+  defp messages_of(events, sessions, joined) do
+    views = Map.new(sessions, &{&1.sid, &1.view})
+
+    queries =
+      events
+      |> counted_queries()
+      |> Enum.filter(&is_map_key(joined, &1.seq))
+      |> Enum.group_by(&joined[&1.seq].seq)
+
+    for %Event{data: data} = event <- Messages.messages(events) do
+      own = Map.get(queries, event.seq, [])
+
+      %{
+        sid: event.sid,
+        seq: event.seq,
+        span: nil,
+        at: datetime(event.at),
+        duration_us: event.duration,
+        callback: data.callback,
+        view: views[event.sid],
+        component: data[:component],
+        id: nil,
+        inferred: false,
+        origin: nil,
+        event: nil,
+        message: data.message,
+        params: nil,
+        changes: nil,
+        queries: length(own),
+        query_us: total(own),
+        error: crash_text(data[:crashed?])
+      }
+    end
+  end
+
+  defp crash_text(true), do: "crashed"
+  defp crash_text(_false), do: nil
+
+  # Queries of LiveView sessions that no callback, render or traced message owns.
+  defp orphans_of(events, sessions, joined) do
     live = for %Session{kind: :live_view, sid: sid} <- sessions, into: MapSet.new(), do: sid
 
     owned =
@@ -1404,6 +1555,7 @@ defmodule PhoenixDevToolbar.Report do
     for event <- counted_queries(events),
         MapSet.member?(live, event.sid),
         not MapSet.member?(owned, {event.sid, event.span}),
+        not is_map_key(joined, event.seq),
         do: event
   end
 
@@ -1452,12 +1604,12 @@ defmodule PhoenixDevToolbar.Report do
   end
 
   # One `handle_info` stand-in per burst of orphan queries (a span, split on gaps).
-  defp inferred_of(events, sessions) do
+  defp inferred_of(events, sessions, joined) do
     views = Map.new(sessions, &{&1.sid, &1.view})
     owners = owners(events, sessions)
 
     events
-    |> orphans_of(sessions)
+    |> orphans_of(sessions, joined)
     |> Enum.group_by(&{&1.sid, &1.span, &1.data[:caller?] == true})
     |> Enum.flat_map(fn {{_sid, _span, caller?}, queries} ->
       queries |> bursts() |> Enum.map(&{caller?, &1})
@@ -1476,6 +1628,7 @@ defmodule PhoenixDevToolbar.Report do
         component: nil,
         id: nil,
         event: nil,
+        message: nil,
         params: nil,
         changes: nil,
         queries: length(burst),

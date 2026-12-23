@@ -11,6 +11,7 @@ defmodule DemoWeb.InteractionLive do
   @impl Phoenix.LiveView
   def mount(params, _session, socket) do
     _ = subscribe(connected?(socket))
+    socket = assign(socket, :nested?, match?(%{"nested" => _}, params))
     {:ok, maybe_hold(socket, connected?(socket), params)}
   end
 
@@ -127,6 +128,32 @@ defmodule DemoWeb.InteractionLive do
   @impl Phoenix.LiveView
   def handle_info(:crash, _socket), do: raise("handle_info crash")
 
+  # Messages of the traced reads (ADR 19): each runs what its name says.
+  def handle_info({:query, label}, socket) do
+    query(label)
+    {:noreply, socket}
+  end
+
+  def handle_info(:quiet, socket), do: {:noreply, socket}
+
+  # A task's query (`start_async` or detached) while this message runs.
+  def handle_info({:release, task}, socket) do
+    ref = Process.monitor(task)
+    send(task, :release)
+
+    receive do
+      {:DOWN, ^ref, :process, ^task, _reason} -> :ok
+    end
+
+    query("releasing")
+    {:noreply, socket}
+  end
+
+  def handle_info(:await, socket) do
+    fn -> query("awaited") end |> Task.async() |> Task.await()
+    {:noreply, socket}
+  end
+
   def handle_info(:start_task, socket), do: {:noreply, hold(socket, :info_task)}
 
   def handle_info(:busy, socket) do
@@ -159,6 +186,7 @@ defmodule DemoWeb.InteractionLive do
     ~H"""
     <p>interaction</p>
     <.live_component module={DemoWeb.InteractionComponent} id="child" />
+    {if @nested?, do: live_render(@socket, DemoWeb.InteractionChildLive, id: "nested-child")}
     """
   end
 

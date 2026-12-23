@@ -5,7 +5,8 @@ defmodule PhoenixDevToolbar.Profile do
   # so they survive the Store trimming old events.
   #
   # One row per `{callback, subject, event}` (subject: the component or nested
-  # LiveView, nil for the page's LiveView); renders are `{:render, component,
+  # LiveView, nil for the page's LiveView; a traced message's tag stands for the
+  # event, ADR 19); renders are `{:render, component,
   # nil}` (`nil` component: the LiveView itself). Event names come from the
   # client, so the number of rows is capped: past @max_keys, new keys share the
   # `:other` row.
@@ -44,6 +45,9 @@ defmodule PhoenixDevToolbar.Profile do
 
   def add(%Profile{} = profile, %Event{plugin: :live_view, kind: :render, data: data} = event),
     do: put(profile, {:render, data.component, nil}, 1, event.duration || 0)
+
+  def add(%Profile{} = profile, %Event{plugin: :live_view_message, data: data} = event),
+    do: put(profile, {data.callback, data.component, data.message}, 1, event.duration || 0)
 
   def add(%Profile{} = profile, %Event{}), do: profile
 

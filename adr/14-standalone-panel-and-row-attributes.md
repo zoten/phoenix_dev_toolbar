@@ -56,6 +56,7 @@ true, missing values are omitted.
 | `n-plus-one` (no sid, seq, duration) | `data-pdt-count`, `data-pdt-callbacks` |
 | `callback` | `data-pdt-callback` (`mount`, `handle_event`, ...), `data-pdt-event`, `data-pdt-error` |
 | `render` | `data-pdt-error` |
+| `message` (a traced `handle_info` or `handle_async`, ADR 19) | `data-pdt-callback` (`handle_info`, `handle_async`), `data-pdt-message` (the tag), `data-pdt-queries`, `data-pdt-error` (it crashed), `data-pdt-skipped` (messages not recorded before it, only above 0) |
 | `client` | `data-pdt-event` (the `phx:*` type) |
 | `request` | `data-pdt-kind` (`response`, `dispatch`, `exception`), `data-pdt-method`, `data-pdt-status`, `data-pdt-error` |
 | `telemetry` (ADR 18) | `data-pdt-kind` (`span`, `exception`, `point`), `data-pdt-name` (dotted), `data-pdt-error` |

@@ -35,12 +35,20 @@ defmodule PhoenixDevToolbar.Report.Compare do
     |> Map.put(:sids, summary.sids)
     |> Map.put(:dropped, summary.dropped)
     |> Map.put(:trimmed, summary.trimmed)
+    |> Map.put(:messages, summary.callbacks.messages)
   end
 
+  # `messages` of a side is only there for its warning.
   defp maybe_warn(%{before: b, after: a} = comparison) do
+    stripped = %{
+      comparison
+      | before: Map.delete(b, :messages),
+        after: Map.delete(a, :messages)
+    }
+
     case warnings(b, a) do
-      [] -> comparison
-      warnings -> Map.put(comparison, :warning, Enum.join(warnings, " "))
+      [] -> stripped
+      warnings -> Map.put(stripped, :warning, Enum.join(warnings, " "))
     end
   end
 
@@ -49,6 +57,7 @@ defmodule PhoenixDevToolbar.Report.Compare do
       b.kind != a.kind or length(b.sids) != length(a.sids)
 
     path = b.path != a.path
+    traced = b.messages > 0 != a.messages > 0
     lost = b.dropped + b.trimmed + a.dropped + a.trimmed > 0
 
     Enum.filter(
@@ -60,6 +69,9 @@ defmodule PhoenixDevToolbar.Report.Compare do
         path &&
           "before is #{inspect(b.path)}, after is #{inspect(a.path)}: different pages, so " <>
             "fixed and new reflect the pages, not a change.",
+        traced &&
+          "only one side has traced messages (before: #{b.messages}, after: #{a.messages}): " <>
+            "if trace_messages differed, callbacks and unattributed deltas are not comparable.",
         lost &&
           "events were lost to the caps (before: #{b.dropped} dropped, #{b.trimmed} trimmed; " <>
             "after: #{a.dropped} dropped, #{a.trimmed} trimmed): totals and findings may be incomplete."

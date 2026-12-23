@@ -278,6 +278,7 @@ defmodule PhoenixDevToolbar.Plugins.Ecto do
       caller?: source == :caller,
       pids: [self() | callers(Process.get(:"$callers"), @callers)],
       initial_call: initial_call(source),
+      live_async?: live_async?(source),
       # Raw params for EXPLAIN (ADR 08): never rendered.
       explain: Explain.capture(raw_sql, sql, metadata[:params])
     }
@@ -306,6 +307,13 @@ defmodule PhoenixDevToolbar.Plugins.Ecto do
   end
 
   defp initial_call(_source), do: nil
+
+  # A `start_async` or `assign_async` task: its queries are no traced message's
+  # (ADR 13).
+  defp live_async?(:caller),
+    do: match?({Phoenix.LiveView.Async, _, _}, Process.get(:"$initial_call"))
+
+  defp live_async?(_source), do: false
 
   defp initial_call(module, fun, arity) do
     name = Atom.to_string(module)
