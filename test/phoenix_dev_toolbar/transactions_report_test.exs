@@ -4,6 +4,7 @@ defmodule PhoenixDevToolbar.TransactionsReportTest do
   use ExUnit.Case, async: false
 
   import PhoenixDevToolbar.ReportFixtures, only: [session: 2]
+  import PhoenixDevToolbar.EnvHelpers, only: [put_app_env: 2]
   import PhoenixDevToolbar.TxnEvents
 
   alias PhoenixDevToolbar.Mcp.Json
@@ -92,11 +93,28 @@ defmodule PhoenixDevToolbar.TransactionsReportTest do
 
     assert [_, _, _, begin_row, lock_row | _] = Report.queries(a.sid)
     assert lock_row.txn == begin_row.seq
-    assert lock_row.lock == %{mode: :for_update, tables: ["accounts"], explicit: true}
+
+    assert lock_row.lock == %{
+             mode: :for_update,
+             tables: ["accounts"],
+             explicit: true,
+             row: "id = 1"
+           }
+
     assert begin_row.lock == nil
 
     # The raw params rows are matched on are nowhere in what is read.
     refute inspect(Report.transactions(a.sid, verbose: true)) =~ "explain"
+  end
+
+  test "the rows are hidden when `id` is a redacted key", %{a: a, b: b} do
+    put_app_env(:redact, ["id"])
+    opposite(a, b)
+
+    assert [%{locks: [%{row: "id = [REDACTED]"} | _]}] = Report.transactions(a.sid)
+    assert [%{text: text}] = Enum.filter(Report.lock_conflicts(), &(&1.kind == :opposite_order))
+    assert text =~ "accounts id = [REDACTED]"
+    refute text =~ "id = 1"
   end
 
   test "summary/2 and markdown/2 name the longest transactions and the findings", %{a: a} do

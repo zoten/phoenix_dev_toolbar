@@ -24,6 +24,12 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
     Repo.query!("CREATE TABLE txn_owners (id int PRIMARY KEY, name text)")
     Repo.query!("INSERT INTO txn_owners VALUES (1, 'Ada'), (2, 'Grace')")
     Repo.query!("INSERT INTO txn_accounts VALUES (1, 100, 1), (2, 100, 2)")
+
+    Repo.query!("""
+    CREATE TABLE txn_wallets (id uuid PRIMARY KEY, balance int, lock_version int,
+      inserted_at timestamp, updated_at timestamp)
+    """)
+
     :ok
   end
 
@@ -255,7 +261,7 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
     assert [%{kind: :lock_outside_transaction, certain: true, text: text}] =
              Report.lock_findings(sid)
 
-    assert text =~ "FOR UPDATE lock on txn_accounts with params [1]"
+    assert text =~ "FOR UPDATE lock on txn_accounts id = 1"
   end
 
   test "advisory locks: a session one outlives its transaction", %{a: sid} do
@@ -310,5 +316,150 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
         {:ok, result} = Tools.call(tool, arguments, base_url: "http://localhost:4000/__pdt")
         IO.puts("#{label}: #{Json.encode!(result)}")
     end
+  end
+
+  # `fun` in a transaction of another page while `holding` is held by the first:
+  # the one real wait, and what was found of it.
+  defp waited_behind(a, b, holding, fun) do
+    test = self()
+
+    holder =
+      on_page(a, fn ->
+        Repo.transaction(fn ->
+          holding.()
+          send(test, :held)
+          step(:release)
+        end)
+      end)
+
+    assert_receive :held, 5_000
+
+    waiter =
+      on_page(b, fn ->
+        Repo.transaction(fn ->
+          [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
+          send(test, {:backend, backend})
+          fun.()
+        end)
+      end)
+
+    assert_receive {:backend, backend}, 5_000
+    wait_until(fn -> blocked?(backend) end, 5_000)
+    hold(50)
+    release(holder)
+    Task.await(waiter, 15_000)
+
+    Enum.filter(Report.lock_conflicts(), &(&1.kind == :waited))
+  end
+
+  defp wallet, do: Repo.insert!(%DemoWeb.Wallet{balance: 100})
+
+  defp locked(schema, id), do: Repo.get(from(r in schema, lock: "FOR UPDATE"), id)
+
+  defp rows(sid), do: for(txn <- Report.transactions(sid), lock <- txn.locks, do: lock.row)
+
+  test "Repo.update of two rows in opposite order, with no deadlock", %{a: a, b: b} do
+    [one, two] = Enum.map([1, 2], &Repo.get!(DemoWeb.Account, &1))
+
+    for {sid, accounts} <- [{a, [one, two]}, {b, [two, one]}] do
+      run(sid, fn ->
+        Repo.transaction(fn -> Enum.each(accounts, &Bank.deposit(&1, 1)) end)
+      end)
+    end
+
+    assert [%{kind: :opposite_order, text: text}] = Report.lock_conflicts()
+    refute text =~ "tables only"
+
+    assert text =~
+             "takes a write lock (UPDATE) on txn_accounts id = 1 then a write lock (UPDATE) " <>
+               "on txn_accounts id = 2"
+
+    print("repo_update_opposite", "lock_conflicts", %{})
+  end
+
+  test "Repo.update of different rows finds nothing", %{a: a, b: b} do
+    [one, two, three, four] = [wallet(), wallet(), wallet(), wallet()]
+
+    for {sid, wallets} <- [{a, [one, two]}, {b, [four, three]}] do
+      run(sid, fn ->
+        Repo.transaction(fn -> Enum.each(wallets, &Bank.deposit(&1, 1)) end)
+      end)
+    end
+
+    assert Report.lock_conflicts() == []
+  end
+
+  test "a Repo.update behind a FOR UPDATE of the same row", %{a: a, b: b} do
+    account = Repo.get!(DemoWeb.Account, 2)
+
+    assert [%{text: text}] =
+             waited_behind(a, b, fn -> locked(DemoWeb.Account, 2) end, fn ->
+               Bank.deposit(account, 1)
+             end)
+
+    assert text =~ "asked for a write lock (UPDATE) on txn_accounts id = 2"
+    assert text =~ "had held a FOR UPDATE lock on txn_accounts id = 2"
+    print("repo_update_wait", "lock_conflicts", %{})
+  end
+
+  test "binary_id: Repo.get with a lock, Repo.update and Repo.delete are one row",
+       %{a: a, b: b} do
+    %{id: id} = wallet = wallet()
+    row = "id = " <> id
+
+    assert [%{text: text}] =
+             waited_behind(a, b, fn -> locked(DemoWeb.Wallet, id) end, fn ->
+               Bank.deposit(wallet, 1)
+             end)
+
+    assert text =~ "on txn_wallets " <> row
+
+    run(a, fn -> Repo.delete!(Repo.get!(DemoWeb.Wallet, id)) end)
+
+    assert Enum.uniq(rows(a)) == [row]
+    assert rows(b) == [row]
+  end
+
+  test "Ecto.Multi with an optimistic lock names its row", %{a: sid} do
+    wallet = wallet()
+
+    run(sid, fn ->
+      change =
+        wallet
+        |> Ecto.Changeset.change(balance: 1)
+        |> Ecto.Changeset.optimistic_lock(:lock_version)
+
+      Ecto.Multi.new()
+      |> Ecto.Multi.update(:wallet, change)
+      |> Ecto.Multi.delete(:gone, fn %{wallet: updated} -> updated end)
+      |> Repo.transaction()
+    end)
+
+    assert rows(sid) == ["id = " <> wallet.id, "id = " <> wallet.id]
+  end
+
+  test "update_all by one id and by a list of ids name their rows", %{a: sid} do
+    id = 1
+    ids = [1, 2]
+    %{id: uuid} = wallet()
+    uuids = [uuid]
+
+    run(sid, fn ->
+      Repo.transaction(fn ->
+        Repo.update_all(from(a in DemoWeb.Account, where: a.id == ^id), inc: [balance: 1])
+        Repo.update_all(from(a in DemoWeb.Account, where: a.id in ^ids), inc: [balance: 1])
+        Repo.update_all(from(a in DemoWeb.Account, where: a.id == 2), inc: [balance: 1])
+        Repo.update_all(from(w in DemoWeb.Wallet, where: w.id in ^uuids), inc: [balance: 1])
+        Repo.all(from(a in DemoWeb.Account, where: a.id in [1, 2], lock: "FOR UPDATE"))
+      end)
+    end)
+
+    assert rows(sid) == [
+             "id = 1",
+             "id in (1, 2)",
+             "id = 2",
+             "id = " <> uuid,
+             "id in (1, 2)"
+           ]
   end
 end

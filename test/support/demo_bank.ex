@@ -19,6 +19,14 @@ defmodule DemoWeb.Bank do
     )
   end
 
+  @doc "Adds to a balance through `Repo.update`: other params every time."
+  def deposit(struct, amount) do
+    change = Ecto.Changeset.change(struct, balance: struct.balance + amount)
+    # Not a tail call: this line stays in the stacktrace.
+    %_{} = updated = Repo.update!(change)
+    updated
+  end
+
   @doc """
   Locks `from` then `to`, running `between` after the first; once more when
   chosen as a deadlock's victim.

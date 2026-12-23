@@ -88,7 +88,9 @@ makes it noise, and then it is noise and not `transaction`, so it is counted onc
 Those statements also delimit the transactions read with their locks (ADR 20). For
 that, SQL cut at 8 KB keeps its last 200 bytes besides (`sql_tail`, on a UTF-8
 boundary): a `FOR UPDATE` clause comes last. The full export adds `txn` and `lock` to
-each query.
+each query. So that two statements on one row can be told apart from two rows, an
+`UPDATE` or `DELETE` also keeps the values of its last 3 params (`where_params`, never
+output; bounds in ADR 20).
 
 **EXPLAIN** (`PhoenixDevToolbar.Explain`).
 - Capture, in `collect/3` (the host process): a query whose SQL starts with `SELECT`

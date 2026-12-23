@@ -193,7 +193,9 @@ defmodule PhoenixDevToolbar.Report do
           stacktrace: [String.t()],
           n_plus_one?: boolean(),
           txn: pos_integer() | nil,
-          lock: %{mode: atom(), tables: [String.t()], explicit: boolean()} | nil
+          lock:
+            %{mode: atom(), tables: [String.t()], explicit: boolean(), row: String.t() | nil}
+            | nil
         }
 
   @typedoc """
@@ -481,8 +483,11 @@ defmodule PhoenixDevToolbar.Report do
   false`), a `LOCK TABLE` mode (`:exclusive`, `:access_exclusive`, ...), or
   `:exclusive` / `:shared` for an advisory lock. `scope` is `:row`, `:table`,
   `:advisory_xact` (released with the transaction) or `:advisory_session`
-  (released only by an unlock). `tables` is empty when unknown. `rows` is the
-  query's redacted params preview, the only hint of which rows.
+  (released only by an unlock). `tables` is empty when unknown. `row` names the
+  rows by id (`id = 1`, `id in (1, 2, +3)`, a UUID as text) when the statement
+  surely does: an equality, `= ANY` or `IN` on `id` in its WHERE, ANDed with
+  anything; else nil, and `id = [REDACTED]` when `id` is a redacted key. `rows`
+  is the query's redacted params preview.
 
   `requested_us` is when the query was sent, from the end of `begin`;
   `duration_us` its whole time, any wait included; `held_us` from the end of the
@@ -498,6 +503,7 @@ defmodule PhoenixDevToolbar.Report do
           scope: :row | :table | :advisory_xact | :advisory_session,
           tables: [String.t()],
           rows: String.t() | nil,
+          row: String.t() | nil,
           option: :nowait | :skip_locked | :try | nil,
           seq: pos_integer(),
           origin: String.t() | nil,
@@ -1453,8 +1459,8 @@ defmodule PhoenixDevToolbar.Report do
 
   defp lock_tag(nil), do: nil
 
-  defp lock_tag(%{spec: spec}),
-    do: %{mode: spec.mode, tables: spec.tables, explicit: spec.explicit}
+  defp lock_tag(%{spec: spec} = lock),
+    do: %{mode: spec.mode, tables: spec.tables, explicit: spec.explicit, row: lock.row}
 
   defp maybe_locks_only(transactions, true),
     do: Enum.filter(transactions, &(&1.locks != [] or &1.findings != []))
@@ -1529,6 +1535,7 @@ defmodule PhoenixDevToolbar.Report do
       scope: spec.scope,
       tables: spec.tables,
       rows: lock.rows,
+      row: lock.row,
       option: spec.option,
       seq: lock.seq,
       origin: lock.origin,

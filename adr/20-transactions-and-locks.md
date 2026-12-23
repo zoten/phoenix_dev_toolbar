@@ -49,9 +49,27 @@ preview), `requested_us`, `duration_us`, `held_us` and `result` (`acquired`, `no
 `failed`, `unknown` for a try lock). A statement repeating the same rows (a stream's
 fetches) is one lock. SQLite has no row locks: transactions only.
 
-**Row identity** is the same whole SQL with the same params: the raw ones kept for
-EXPLAIN (never output), else a preview with nothing cut or redacted. `SKIP LOCKED`
-never proves two rows equal.
+**Row identity** is, first, the id: a row lock of one table whose top level WHERE
+compares `id` by equality (`= $3`, `= 5`, `= ANY($1)`, `IN (...)`), ANDed with anything
+(a `lock_version`, a tenant column), names its rows. The same table, prefix included,
+and a common id is the same row, whatever the statement: a `SELECT ... FOR UPDATE`, a
+`Repo.update` and a `Repo.delete` match. Ids with none in common prove the rows differ.
+An `OR`, a subquery, a `CASE`, a join or a second table, a cut statement or a value that
+was not captured: no id. Only `id` is read: the schema, so the primary key, is not known.
+
+Values come from what the database got: the raw params kept for EXPLAIN (a SELECT),
+`where_params` for a write, or the SQL's literal. A UUID written as text equals its 16
+bytes, `'5'` equals `5`. A lock's `row` shows them (`id = 1`, `id in (1, 2, +3)`, at most
+50), `id = [REDACTED]` when `id` is a redacted key.
+
+`where_params` (collect time, `UPDATE` and `DELETE` only): the last 3 params with their
+positions, kept when integers, binaries of at most 64 bytes, date, time, decimal or
+`Postgrex` scalars, or a list of at most 50 of those. Never output. The only cost that
+grows with the params is walking to the end of the list.
+
+Without an id, a row is the same whole SQL with the same params: the raw ones kept for
+EXPLAIN, else a preview with nothing cut or redacted. `SKIP LOCKED` never proves two
+rows equal.
 
 **Findings**: a `kind`, one sentence, the `seqs`, the transactions, a `count`, and
 `certain`. Conflicts follow Postgres' row and table lock matrices (an `UPDATE` is
@@ -64,12 +82,12 @@ never proves two rows equal.
 | `session_advisory` | a session advisory lock with no later unlock of that process that may release it | yes, unless the page lost events |
 | `held_idle` | locks held through a gap of 100 ms or more | yes, unless the page lost events |
 | `waited` | a lock query of another process ended between 1 ms before and 5 ms after the end of a transaction that held the same row (or advisory key, or a `LOCK TABLE`) in a conflicting mode since before it started, and they overlapped 1 ms or more. The waiter may be a statement outside a transaction | no |
-| `opposite_order` | two processes take the same two rows the other way round, or two tables ("tables only: may touch different rows"). The second lock must be one that waits. Two statements on one table with the same params count as one row. No finding under a common earlier lock on the same row, key or table (`LOCK TABLE`) | no |
+| `opposite_order` | two processes take the same two rows the other way round, or two tables ("tables only: may touch different rows", never when the ids of one table have none in common). The second lock must be one that waits. Without ids, two statements on one table with the same params count as one row. No finding under a common earlier lock on the same row, key or table (`LOCK TABLE`) | no |
 
 A wait is never claimed from a duration alone. Each pattern is one finding with a
 count. Matching costs grow with the queries, not their square: holders are indexed
 by resource and end time, and order pairs by resource (the first 16 of a
-transaction). Measured: 500 queries of a page in a few ms; a full Store of 25,000
+transaction, a common earlier lock looked for among 64). Measured: 500 queries of a page in a few ms; a full Store of 25,000
 queries in `lock_conflicts` in under 1 s.
 
 **Read by**: `Report.transactions/2`, `lock_findings/2` (a page) and
@@ -123,9 +141,13 @@ positions and words in the pure `Panels.EctoTimeline`):
   session), foreign key and unique index locks, locks taken in triggers or
   functions, the row order of a multi row `FOR UPDATE`. No finding does not mean
   no contention.
-- An `UPDATE` whose params include a changing `updated_at` never proves the same
-  row twice: its waits and row level opposite orders are missed, and two rows of
-  one table in opposite order then give no finding before the deadlock.
+- A row named another way (a unique `email`, a primary key not called `id`, a composite
+  one) is only matched with the same SQL and params: an `UPDATE` with a changing
+  `updated_at` then never matches, and its waits and opposite orders are missed.
+- No id for a `?` placeholder (MyXQL), a statement starting with a CTE, or an `id` before
+  the last 3 params of a write (three or more conditions after it, or an `IN` list of
+  more than 3 inlined params).
+- A column called `id` that does not identify a row reads two rows as one.
 - Savepoints are not followed: locks released by a rolled back savepoint stay listed.
 - Two dynamic repos of one module read as one; two repos on one database as two.
 - Mode upgrades of one row (share, then update) are not reported.

@@ -232,6 +232,42 @@ defmodule PhoenixDevToolbar.Plugins.EctoTest do
     refute Map.has_key?(short, :sql_tail)
   end
 
+  test "keeps the values of a write's last three params, by position", %{sid: sid} do
+    update = ~s|UPDATE "a" SET "x" = $1 WHERE "id" = $2|
+    uuid = :binary.copy(<<200>>, 16)
+    now = ~U[2026-01-01 00:00:00Z]
+
+    for {query, params} <- [
+          {update, [1, 2]},
+          {~s| delete FROM "a"|, [1, 2, 3, uuid, [4, 5]]},
+          {update, Enum.to_list(1..1000)}
+        ] do
+      run_query(sid, query_metadata(%{query: query, params: params}))
+    end
+
+    # A long binary, a map, a long list and a huge integer are left out.
+    big = Integer.pow(2, 70)
+    long = String.duplicate("x", 65)
+    run_query(sid, query_metadata(%{query: update, params: [now, long, %{a: 1}, big]}))
+    run_query(sid, query_metadata(%{query: update, params: [Enum.to_list(1..51), now, 7]}))
+
+    assert Enum.map(Store.events(sid), & &1.data[:where_params]) == [
+             [{1, 1}, {2, 2}],
+             [{3, 3}, {4, uuid}, {5, [4, 5]}],
+             [{998, 998}, {999, 999}, {1000, 1000}],
+             nil,
+             [{2, now}, {3, 7}]
+           ]
+  end
+
+  test "keeps no param values for other statements", %{sid: sid} do
+    for query <- ["SELECT $1", ~s|INSERT INTO "a" VALUES ($1)|, "begin", "up"] do
+      run_query(sid, query_metadata(%{query: query, params: [1]}))
+    end
+
+    refute Enum.any?(Store.events(sid), &Map.has_key?(&1.data, :where_params))
+  end
+
   test "skips, with a warning, configured modules that are not repos" do
     put_app_env(:repos, [DemoWeb.HelloPlug])
 

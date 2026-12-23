@@ -18,6 +18,8 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
   # pair search costs at most 120 pairs per transaction, never transactions².
   @resources 16
   @variants 8
+  # The earlier locks looked at for a common one: a lock can name 50 rows.
+  @gates 64
 
   @kind_order %{
     deadlock: 0,
@@ -422,22 +424,64 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
 
   # [{resource, lock}], the first lock of each, in order.
   defp resources(%{locks: locks, repo: repo}, level) do
-    reader = if level == :exact, do: &exact_resources/2, else: &table_resources/2
+    locks = Enum.reject(locks, &(&1.result in [:none, :unknown]))
 
     locks
-    |> Enum.reject(&(&1.result in [:none, :unknown]))
-    |> Enum.flat_map(fn lock -> Enum.map(reader.(lock, repo), &{&1, lock}) end)
+    |> Enum.flat_map(level_reader(level, locks, repo))
     |> Enum.uniq_by(&elem(&1, 0))
     |> Enum.take(@resources)
   end
 
+  defp level_reader(:exact, _locks, repo),
+    do: fn lock -> Enum.map(exact_resources(lock, repo), &{&1, lock}) end
+
+  # A table resource stands for every row the transaction locked in it.
+  defp level_reader(:table, locks, repo) do
+    ids = table_ids(locks)
+
+    fn lock ->
+      Enum.map(table_resources(lock, repo), fn resource ->
+        {resource, Map.put(lock, :table_ids, Map.get(ids, resource_table(resource)))}
+      end)
+    end
+  end
+
+  # Per table, the ids of all its row locks, or nil when one lock's are unknown.
+  defp table_ids(locks) do
+    for %{spec: %{scope: scope, tables: tables}} = lock <- locks,
+        scope in [:row, :table],
+        table <- tables,
+        reduce: %{} do
+      acc -> Map.update(acc, table, ids_of(lock), &union(&1, ids_of(lock)))
+    end
+  end
+
+  defp ids_of(%{spec: %{scope: :row, option: option}, ids: ids})
+       when is_list(ids) and option != :skip_locked,
+       do: MapSet.new(ids)
+
+  defp ids_of(_lock), do: nil
+
+  defp union(nil, _ids), do: nil
+  defp union(_ids, nil), do: nil
+  defp union(ids, more), do: MapSet.union(ids, more)
+
+  # Known ids with none in common: surely different rows.
+  defp apart?(%{table_ids: %MapSet{} = one}, %{table_ids: %MapSet{} = other}),
+    do: MapSet.disjoint?(one, other)
+
+  defp apart?(_lock, _other), do: false
+
   # The exact resources a transaction got hold of, with their order: what can
   # serialise two transactions.
   defp exact_held(%{locks: locks, repo: repo}) do
-    for lock <- locks,
-        lock.result == :acquired,
-        resource <- exact_resources(lock, repo),
-        do: {resource, lock}
+    held =
+      for lock <- locks,
+          lock.result == :acquired,
+          resource <- exact_resources(lock, repo),
+          do: {resource, lock}
+
+    held |> Enum.uniq_by(fn {resource, lock} -> {resource, lock.spec} end) |> Enum.take(@gates)
   end
 
   defp file(pairs, _txn, [], _exact), do: pairs
@@ -460,8 +504,8 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
     end
   end
 
-  # Two table wide resources must be two tables. Two statements on one table
-  # with the same params are likely the same row: no order to invert.
+  # Two table wide resources must be two tables. One id, or two statements on
+  # one table with the same params, is likely one row: no order to invert.
   defp distinct?({:table, _, one}, {:table, _, other}), do: one != other
 
   defp distinct?({:row, repo, table, {_, same}}, {:row, repo, table, {_, same}}),
@@ -472,7 +516,8 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
   defp add_variant(pairs, key, txn, a, b, gates) do
     signature =
       {a.spec.mode, a.spec.write, a.spec.option, b.spec.mode, b.spec.write, a.origin, b.origin,
-       Enum.map(gates, fn {resource, lock} -> {resource, lock.spec.mode} end)}
+       Enum.map(gates, fn {resource, lock} -> {resource, lock.spec.mode} end),
+       Map.get(a, :table_ids), Map.get(b, :table_ids)}
 
     entry = {txn.seq, txn.pid, a, b}
 
@@ -501,7 +546,7 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
        ),
        do:
          Locks.conflict?(a1.spec, a2.spec) and Locks.conflict?(b1.spec, b2.spec) and
-           not gated?(one.gates, other.gates)
+           not apart?(a1, a2) and not apart?(b1, b2) and not gated?(one.gates, other.gates)
 
   # A common earlier lock makes the two take turns: no deadlock.
   defp gated?(gates, others) do
@@ -565,20 +610,25 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
   ## Words
 
   # A lock in words: `FOR UPDATE on accounts`, `write lock on users`.
-  defp describe(%{spec: spec} = lock), do: describe_spec(spec, lock.rows)
+  defp describe(%{spec: spec} = lock), do: describe_spec(spec, lock)
 
-  defp describe_spec(%{scope: scope} = spec, rows)
-       when scope in [:advisory_xact, :advisory_session],
-       do: "a #{advisory_kind(scope)} #{spec.mode} advisory lock#{advisory_key(spec.key, rows)}"
+  defp describe_spec(%{scope: scope} = spec, lock)
+       when scope in [:advisory_xact, :advisory_session] do
+    "a #{advisory_kind(scope)} #{spec.mode} advisory lock#{advisory_key(spec.key, lock.rows)}"
+  end
 
-  defp describe_spec(%{scope: :table} = spec, _rows),
+  defp describe_spec(%{scope: :table} = spec, _lock),
     do: "a #{words(spec.mode)} table lock on #{table_text(spec.tables)}"
 
-  defp describe_spec(%{mode: :write} = spec, rows),
-    do: "a write lock (#{verb(spec.write)}) on #{table_text(spec.tables)}#{params_text(rows)}"
+  defp describe_spec(%{mode: :write} = spec, lock),
+    do: "a write lock (#{verb(spec.write)}) on #{table_text(spec.tables)}#{which(lock)}"
 
-  defp describe_spec(spec, rows),
-    do: "a #{words(spec.mode)} lock on #{table_text(spec.tables)}#{params_text(rows)}"
+  defp describe_spec(spec, lock),
+    do: "a #{words(spec.mode)} lock on #{table_text(spec.tables)}#{which(lock)}"
+
+  # The rows by id when known, else the params.
+  defp which(%{row: row}) when is_binary(row), do: " " <> clip(row)
+  defp which(%{rows: rows}), do: params_text(rows)
 
   defp advisory_kind(:advisory_xact), do: "transaction"
   defp advisory_kind(:advisory_session), do: "session"
@@ -635,6 +685,12 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
 
   # The resources a lock stands for, exact ones only (`:row`, `:advisory`,
   # `:whole` table), or table wide (`:table`).
+  # A row lock known by id is that row, whatever the statement. SKIP LOCKED
+  # takes different rows by design.
+  defp exact_resources(%{spec: %{scope: :row, tables: tables, option: option}, ids: ids}, repo)
+       when is_list(ids) and option != :skip_locked,
+       do: for(table <- tables, id <- ids, do: {:row, repo, table, {:id, id}})
+
   defp exact_resources(%{spec: %{scope: :row, tables: tables}, row_key: key}, repo)
        when key != nil,
        do: for(table <- tables, do: {:row, repo, table, key})

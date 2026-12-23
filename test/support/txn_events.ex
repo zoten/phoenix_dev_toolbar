@@ -29,6 +29,13 @@ defmodule PhoenixDevToolbar.TxnEvents do
       explain: Keyword.get_lazy(opts, :explain, fn -> explain(sql, params) end)
     }
 
+    # `where:` is what the collector keeps of a write: {position, value} pairs.
+    data =
+      case opts[:where] do
+        nil -> data
+        kept -> Map.put(data, :where_params, kept)
+      end
+
     data =
       case opts[:tail] do
         nil -> data

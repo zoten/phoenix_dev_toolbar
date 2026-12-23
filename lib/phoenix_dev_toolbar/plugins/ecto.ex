@@ -65,6 +65,12 @@ defmodule PhoenixDevToolbar.Plugins.Ecto do
   @callers 4
   # The end of cut SQL kept besides it: `FOR UPDATE` comes last (ADR 20).
   @tail_bytes 200
+  # The params kept from the end of an UPDATE or DELETE, to tell which row it
+  # writes (ADR 20), and what each may hold.
+  @where_params 3
+  @key_bytes 64
+  @key_list 50
+  @key_structs [Date, Time, NaiveDateTime, DateTime, Duration, Postgrex.Interval, Postgrex.INET]
 
   @impl PhoenixDevToolbar.Plugin
   def init(opts) do
@@ -261,6 +267,69 @@ defmodule PhoenixDevToolbar.Plugins.Ecto do
   defp failed(%{result: {:error, _}}), do: 1
   defp failed(_data), do: 0
 
+  # Never output, like `explain`. The values of the last params, by position:
+  # an Ecto write ends with its WHERE. Walking to them is the only cost that
+  # grows with the params; no term bigger than the caps is read or copied.
+  defp put_where_params(data, sql, params) when is_binary(sql) and is_list(params) do
+    with true <- write?(sql),
+         [_ | _] = kept <- where_params(params, 1) do
+      Map.put(data, :where_params, kept)
+    else
+      _not_a_keyed_write -> data
+    end
+  end
+
+  defp put_where_params(data, _sql, _params), do: data
+
+  defp write?(<<c, rest::binary>>) when c in [?\s, ?\t, ?\r, ?\n], do: write?(rest)
+
+  defp write?(<<verb::binary-size(6), _rest::binary>>),
+    do: String.downcase(verb, :ascii) in ["update", "delete"]
+
+  defp write?(_sql), do: false
+
+  defp where_params([_ | [_, _, _ | _] = rest], position), do: where_params(rest, position + 1)
+  defp where_params(last, position), do: key_params(last, position, @where_params)
+
+  defp key_params([param | rest], position, left) when left > 0 do
+    case key_param(param) do
+      {:ok, value} -> [{position, value} | key_params(rest, position + 1, left - 1)]
+      :skip -> key_params(rest, position + 1, left - 1)
+    end
+  end
+
+  defp key_params(_done_or_improper, _position, _left), do: []
+
+  # A scalar, or a short list of them (`= ANY($1)`).
+  defp key_param(list) when is_list(list), do: key_list(list, @key_list, [])
+  defp key_param(param), do: key_scalar(param)
+
+  defp key_list([], _left, acc), do: {:ok, Enum.reverse(acc)}
+
+  defp key_list([param | rest], left, acc) when left > 0 do
+    case key_scalar(param) do
+      {:ok, value} -> key_list(rest, left - 1, [value | acc])
+      :skip -> :skip
+    end
+  end
+
+  defp key_list(_long_or_improper, _left, _acc), do: :skip
+
+  defp key_scalar(int)
+       when is_integer(int) and int >= -0x8000000000000000 and int <= 0x7FFFFFFFFFFFFFFF,
+       do: {:ok, int}
+
+  defp key_scalar(binary) when is_binary(binary) and byte_size(binary) <= @key_bytes,
+    do: {:ok, :binary.copy(binary)}
+
+  # Matched by name: `decimal` is not a dependency.
+  defp key_scalar(%{__struct__: Decimal, coef: coef} = decimal)
+       when is_integer(coef) and coef <= 0x7FFFFFFFFFFFFFFF,
+       do: {:ok, decimal}
+
+  defp key_scalar(%module{} = struct) when module in @key_structs, do: {:ok, struct}
+  defp key_scalar(_other), do: :skip
+
   # Stored params never exceed this many bytes (ADR 03).
   @params_bytes 2048
 
@@ -285,7 +354,7 @@ defmodule PhoenixDevToolbar.Plugins.Ecto do
       explain: Explain.capture(raw_sql, sql, metadata[:params])
     }
 
-    data = put_tail(data, raw_sql, sql)
+    data = data |> put_tail(raw_sql, sql) |> put_where_params(sql, metadata[:params])
 
     {:record, Event.new(:ecto, :query, data, duration: total(measurements))}
   end

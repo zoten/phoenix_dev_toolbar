@@ -212,7 +212,7 @@ defmodule PhoenixDevToolbar.TransactionsTest do
                build(events).findings
 
       assert finding.text =~
-               "A FOR UPDATE lock on users with params [1] (query #1 at lib/app.ex:3"
+               "A FOR UPDATE lock on users id = 1 (query #1 at lib/app.ex:3"
 
       assert finding.text =~ "released as soon as the query ended"
     end
@@ -423,13 +423,42 @@ defmodule PhoenixDevToolbar.TransactionsTest do
       assert finding.text =~ "Take both locks in the same order in both."
     end
 
-    test "tables only when the rows differ or are unknown" do
+    test "tables only when the rows are unknown" do
+      by_owner = fn table ->
+        ~s|SELECT x."id" FROM "#{table}" AS x WHERE x."owner_id" = $1 FOR UPDATE|
+      end
+
+      takes_by_owner = fn base, who, [{one, a}, {other, b}] ->
+        [
+          begin(base, who, base),
+          query(base + 1, who, base + 1, by_owner.(one), params: [a]),
+          query(base + 2, who, base + 2, by_owner.(other), params: [b]),
+          commit(base + 3, who, base + 3)
+        ]
+      end
+
+      events =
+        takes_by_owner.(10, :a, [{"users", 1}, {"accounts", 2}]) ++
+          takes_by_owner.(30, :b, [{"accounts", 3}, {"users", 4}])
+
+      assert [%{kind: :opposite_order, text: text}] = build(events).findings
+      assert text =~ "(tables only: may touch different rows)"
+    end
+
+    test "nothing when the ids prove the rows differ" do
       events =
         takes(10, :a, [{"users", 1}, {"accounts", 2}]) ++
           takes(30, :b, [{"accounts", 3}, {"users", 4}])
 
-      assert [%{kind: :opposite_order, text: text}] = build(events).findings
-      assert text =~ "(tables only: may touch different rows)"
+      assert build(events).findings == []
+    end
+
+    test "nothing for one table's rows apart, with the other table shared" do
+      events =
+        takes(10, :a, [{"users", 1}, {"accounts", 2}]) ++
+          takes(30, :b, [{"accounts", 2}, {"users", 4}])
+
+      assert build(events).findings == []
     end
 
     test "implied writes are enough" do

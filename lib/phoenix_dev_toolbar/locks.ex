@@ -38,8 +38,17 @@ defmodule PhoenixDevToolbar.Locks do
           tables: [String.t()],
           option: option(),
           write: :update | :delete | :upsert | nil,
-          key: {String.t(), boolean()} | nil
+          key: {String.t(), boolean()} | nil,
+          ids: [id_value()] | nil
         }
+
+  @typedoc """
+  One value the WHERE compares the `id` column with: a literal, a param, or an
+  array param (`= ANY($1)`). `ids` is nil when the statement does not surely
+  name its rows that way.
+  """
+  @type id_value ::
+          {:literal, integer() | String.t()} | {:param, pos_integer()} | {:any, pos_integer()}
 
   @typedoc "`key` of an advisory lock: its arguments as text, and whether they hold params."
   @type unlock :: :all | {String.t(), boolean()} | nil
@@ -72,6 +81,11 @@ defmodule PhoenixDevToolbar.Locks do
     "pg_try_advisory_xact_lock_shared" => {:advisory_xact, :shared, :try}
   }
   @unlocks ~w(pg_advisory_unlock pg_advisory_unlock_shared)
+
+  # The words that end a WHERE, and those that make it name more than it says.
+  @after_where ~w(order group limit offset for returning window having union intersect
+                  except lock fetch)
+  @opaque_words ~w(or select case)
 
   @table_modes %{
     "access share" => :access_share,
@@ -207,6 +221,7 @@ defmodule PhoenixDevToolbar.Locks do
       [&for_clauses/1, &share_mode/1, &lock_table/1, &writes/1]
       |> Enum.flat_map(& &1.(tokens))
       |> inherit(locks)
+      |> Enum.map(&%{&1 | ids: ids(tokens, &1)})
 
     {Enum.reverse(own, locks), unlocks}
   end
@@ -299,7 +314,8 @@ defmodule PhoenixDevToolbar.Locks do
       tables: tables,
       option: option,
       write: nil,
-      key: nil
+      key: nil,
+      ids: nil
     }
 
   # MySQL's `LOCK IN SHARE MODE`.
@@ -458,6 +474,163 @@ defmodule PhoenixDevToolbar.Locks do
   defp render_token(:comma), do: ","
   defp render_token(:dot), do: "."
   defp render_token(:semi), do: ";"
+
+  ## The rows a level names
+
+  # The values its WHERE compares the `id` of its only table with, ANDed with
+  # anything else. An OR, a subquery, a CASE or a second table: nil.
+  defp ids(tokens, %{scope: :row, tables: [table], write: write}) when write != :upsert do
+    with {:ok, alias_name} <- sole_table(tokens, table, write),
+         {:ok, where} <- where(tokens),
+         false <- opaque?(where) do
+      where |> conjuncts() |> Enum.find_value(&id_equality(&1, {table, alias_name}))
+    else
+      _unknown -> nil
+    end
+  end
+
+  defp ids(_tokens, _lock), do: nil
+
+  defp sole_table(tokens, table, write) do
+    joined? = Enum.any?(tokens, &(&1 in [{:w, "join"}, {:w, "using"}]))
+
+    case {joined?, write, from_tables(tokens, nil, [])} do
+      {false, :update, []} -> {:ok, target_alias(tokens, table)}
+      {false, write, [{^table, alias_name}]} when write != :update -> {:ok, alias_name}
+      _other -> :error
+    end
+  end
+
+  defp target_alias([{:w, "update"} | rest], table) do
+    case rest |> skip_words(["only"]) |> name() do
+      {^table, rest} -> rest |> table_alias() |> elem(0) |> not_set()
+      _other -> target_alias(rest, table)
+    end
+  end
+
+  defp target_alias([_token | rest], table), do: target_alias(rest, table)
+  defp target_alias([], _table), do: nil
+
+  defp not_set("set"), do: nil
+  defp not_set(alias_name), do: alias_name
+
+  defp where(tokens) do
+    with [_where | rest] <- Enum.drop_while(tokens, &(&1 != {:w, "where"})),
+         false <- {:w, "where"} in rest do
+      {:ok, Enum.take_while(rest, &(not ends_where?(&1)))}
+    else
+      _none_or_two -> :error
+    end
+  end
+
+  defp ends_where?({:w, word}), do: word in @after_where
+  defp ends_where?(_token), do: false
+
+  defp opaque?(tokens) do
+    Enum.any?(tokens, fn
+      {:w, word} -> word in @opaque_words
+      {:g, inner} -> opaque?(inner)
+      _token -> false
+    end)
+  end
+
+  defp conjuncts(tokens) do
+    tokens
+    |> split({:w, "and"})
+    |> Enum.flat_map(fn
+      [{:g, inner}] -> conjuncts(inner)
+      condition -> [condition]
+    end)
+  end
+
+  # `id = v`, `v = id`, `id = ANY($1)` or `id IN (v, ...)`: the values, or nil.
+  defp id_equality(tokens, table) do
+    case id_column(tokens, table) do
+      {:ok, rest} -> compared(rest)
+      :error -> reversed_equality(tokens, table)
+    end
+  end
+
+  defp reversed_equality([value, {:o, "="} | column], table) do
+    case id_column(column, table) do
+      {:ok, []} -> values([[value]])
+      _other -> nil
+    end
+  end
+
+  defp reversed_equality(_tokens, _table), do: nil
+
+  defp compared([{:o, "="}, {:w, "any"}, {:g, [{:p, "$" <> position} | casts]}]) do
+    case casts?(casts) do
+      true -> [{:any, String.to_integer(position)}]
+      false -> nil
+    end
+  end
+
+  defp compared([{:o, "="} | value]), do: values([value])
+  defp compared([{:w, "in"}, {:g, list}]), do: list |> split(:comma) |> values()
+  defp compared(_tokens), do: nil
+
+  # `id`, `alias.id`, `table.id` or `schema.table.id`: {:ok, what follows}.
+  defp id_column([{kind, schema}, :dot, {other, name}, :dot, {last, "id"} | rest], {table, _})
+       when kind in [:w, :q] and other in [:w, :q] and last in [:w, :q] do
+    case schema <> "." <> name == table do
+      true -> {:ok, rest}
+      false -> :error
+    end
+  end
+
+  defp id_column([{kind, qualifier}, :dot, {last, "id"} | rest], {table, alias_name})
+       when kind in [:w, :q] and last in [:w, :q] do
+    case qualifier in [table, alias_name] do
+      true -> {:ok, rest}
+      false -> :error
+    end
+  end
+
+  defp id_column([{kind, "id"} | rest], _table) when kind in [:w, :q], do: {:ok, rest}
+  defp id_column(_tokens, _table), do: :error
+
+  # Every value must be read: a part of the set would prove rows differ.
+  defp values(lists) do
+    found = Enum.map(lists, &value/1)
+
+    case Enum.all?(found) do
+      true -> found
+      false -> nil
+    end
+  end
+
+  defp value([{:o, "-"}, {:n, digits} | casts]), do: number("-" <> digits, casts)
+  defp value([{:n, digits} | casts]), do: number(digits, casts)
+
+  defp value([{:p, "$" <> position} | casts]),
+    do: cast({:param, String.to_integer(position)}, casts)
+
+  defp value([{:s, text} | casts]), do: cast({:literal, text}, casts)
+  defp value(_tokens), do: nil
+
+  defp number(digits, casts) when byte_size(digits) <= 20 do
+    case Integer.parse(digits) do
+      {number, ""} -> cast({:literal, number}, casts)
+      _other -> nil
+    end
+  end
+
+  defp number(_digits, _casts), do: nil
+
+  defp cast(value, casts) do
+    case casts?(casts) do
+      true -> value
+      false -> nil
+    end
+  end
+
+  # What may follow a value: `::uuid`, `::bigint[]`.
+  defp casts?([]), do: true
+  defp casts?([{:o, ":"}, {:o, ":"}, {kind, _} | rest]) when kind in [:w, :q], do: casts?(rest)
+  defp casts?([{:o, "["}, {:o, "]"} | rest]), do: casts?(rest)
+  defp casts?(_tokens), do: false
 
   ## Tables of a level
 

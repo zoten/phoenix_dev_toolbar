@@ -15,8 +15,12 @@ defmodule PhoenixDevToolbar.Transactions do
   alias PhoenixDevToolbar.Locks
   alias PhoenixDevToolbar.QueryFrames
   alias PhoenixDevToolbar.Transactions.Findings
+  alias PhoenixDevToolbar.Truncate
 
   @txn_findings 5
+  # The ids one lock is matched by; more reads as unknown.
+  @lock_ids 50
+  @shown_ids 2
   @cut_marks ["[REDACTED]", "…", "...", "[truncated]"]
 
   @type kind ::
@@ -218,6 +222,8 @@ defmodule PhoenixDevToolbar.Transactions do
     identity = identity(data)
 
     Enum.map(specs, fn spec ->
+      ids = ids(spec, data)
+
       %{
         spec: spec,
         seq: event.seq,
@@ -228,7 +234,9 @@ defmodule PhoenixDevToolbar.Transactions do
         at: event.at,
         result: lock_result(spec, data[:result]),
         identity: identity,
-        row_key: row_key(spec, data, identity)
+        row_key: row_key(spec, data, identity),
+        ids: ids,
+        row: row(ids)
       }
     end)
   end
@@ -271,6 +279,137 @@ defmodule PhoenixDevToolbar.Transactions do
   end
 
   defp row_key(_spec, _data, _identity), do: nil
+
+  ## The rows, by id
+
+  # The ids the statement surely names, in one form whatever wrote them, or nil.
+  # A cut statement's WHERE may go on.
+  defp ids(%{ids: nil}, _data), do: nil
+  defp ids(_spec, %{sql_tail: _}), do: nil
+
+  defp ids(%{ids: values}, data) do
+    with false <- String.ends_with?(data[:sql], " [truncated]"),
+         {:ok, ids} <- resolve(values, data),
+         true <- ids != [] and length(ids) <= @lock_ids do
+      ids |> Enum.uniq() |> Enum.sort()
+    else
+      _unknown -> nil
+    end
+  end
+
+  defp resolve(values, data) do
+    Enum.reduce_while(values, {:ok, []}, fn value, {:ok, acc} ->
+      case found(value, data) do
+        {:ok, ids} -> {:cont, {:ok, ids ++ acc}}
+        :error -> {:halt, :error}
+      end
+    end)
+  end
+
+  defp found({:literal, value}, _data), do: canonical_all([value])
+
+  defp found({:param, position}, data) do
+    case param(data, position) do
+      {:ok, value} -> canonical_all([value])
+      :error -> :error
+    end
+  end
+
+  defp found({:any, position}, data) do
+    case param(data, position) do
+      {:ok, list} when is_list(list) -> canonical_all(list)
+      _other -> :error
+    end
+  end
+
+  # A SELECT's params are all kept for EXPLAIN, a write's last ones apart. Both
+  # are what the database got (dumped), not what the host's code passed.
+  defp param(%{explain: {:ok, raw}}, position), do: Enum.fetch(raw, position - 1)
+
+  defp param(%{where_params: kept}, position) do
+    case List.keyfind(kept, position, 0) do
+      {_position, value} -> {:ok, value}
+      nil -> :error
+    end
+  end
+
+  defp param(_data, _position), do: :error
+
+  defp canonical_all(values) do
+    ids = Enum.map(values, &canonical/1)
+
+    case :error in ids do
+      true -> :error
+      false -> {:ok, ids}
+    end
+  end
+
+  # A UUID written in the SQL is the 16 bytes a param carries, and `'5'` is 5.
+  defp canonical(
+         <<a::binary-8, ?-, b::binary-4, ?-, c::binary-4, ?-, d::binary-4, ?-, e::binary-12>> =
+           text
+       ) do
+    case Base.decode16(a <> b <> c <> d <> e, case: :mixed) do
+      {:ok, bytes} -> bytes
+      :error -> text
+    end
+  end
+
+  defp canonical(text) when is_binary(text) do
+    case Integer.parse(text) do
+      {number, ""} -> same_text(number, text)
+      _other -> text
+    end
+  end
+
+  defp canonical(id) when is_integer(id) or is_struct(id), do: id
+  defp canonical(_other), do: :error
+
+  defp same_text(number, text) do
+    case Integer.to_string(number) do
+      ^text -> number
+      _padded -> text
+    end
+  end
+
+  # For display: `id = 1`, `id in (1, 2, +3)`.
+  defp row(nil), do: nil
+
+  defp row(ids) do
+    case Truncate.sensitive_key?("id") do
+      true -> "id = [REDACTED]"
+      false -> row_text(ids)
+    end
+  end
+
+  defp row_text([id]), do: "id = " <> id_text(id)
+
+  defp row_text(ids) do
+    {shown, rest} = Enum.split(ids, @shown_ids)
+    more = if rest == [], do: [], else: ["+#{length(rest)}"]
+
+    "id in (" <> Enum.join(Enum.map(shown, &id_text/1) ++ more, ", ") <> ")"
+  end
+
+  defp id_text(id) when is_integer(id), do: Integer.to_string(id)
+
+  defp id_text(id) when is_binary(id) do
+    case {String.printable?(id), id} do
+      {true, _} ->
+        Truncate.prefix(id, 40)
+
+      {false, <<_::binary-16>>} ->
+        uuid_text(id)
+
+      {false, _} ->
+        "0x" <> Base.encode16(binary_part(id, 0, min(byte_size(id), 16)), case: :lower)
+    end
+  end
+
+  defp id_text(id), do: id |> inspect(limit: 5) |> Truncate.prefix(40)
+
+  defp uuid_text(<<a::binary-4, b::binary-2, c::binary-2, d::binary-2, e::binary-6>>),
+    do: Enum.map_join([a, b, c, d, e], "-", &Base.encode16(&1, case: :lower))
 
   ## The fold, one {sid, process, repo}
 
