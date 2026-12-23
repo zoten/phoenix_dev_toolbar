@@ -23,6 +23,8 @@ defmodule PhoenixDevToolbar.Panels.EctoTimelineTest do
         requested_us: 0,
         duration_us: 1_000,
         held_us: 9_000,
+        released_by: nil,
+        held_certain: true,
         result: :acquired,
         sql: "SELECT 1 FOR UPDATE"
       },
@@ -93,7 +95,7 @@ defmodule PhoenixDevToolbar.Panels.EctoTimelineTest do
     test "by the error", %{statements: statements} do
       lane =
         only_lane(%{
-          locks: [lock(%{held_us: 4_000})],
+          locks: [lock(%{held_us: 4_000, released_by: :error})],
           statements: statements.(statement(3, 5_000, %{error: "boom"}))
         })
 
@@ -102,28 +104,32 @@ defmodule PhoenixDevToolbar.Panels.EctoTimelineTest do
       assert lane.held_bar.width == 40.0
     end
 
-    test "by a rollback to a savepoint, or for a reason not captured", %{statements: statements} do
-      savepoint = statement(3, 5_000, %{sql: "ROLLBACK TO SAVEPOINT s1"})
+    test "by a rollback to a savepoint, or an unlock" do
+      status = fn why ->
+        only_lane(%{locks: [lock(%{held_us: 4_000, released_by: why})]}).status
+      end
 
+      assert status.(:rollback_to_savepoint) =~ "released by a rollback to a savepoint"
+      assert status.(:unlock) =~ "released by an unlock"
+      refute status.(:transaction_end) =~ "released"
+    end
+
+    test "says likely when the events do not prove it" do
       lane =
-        only_lane(%{locks: [lock(%{held_us: 4_000})], statements: statements.(savepoint)})
+        only_lane(%{locks: [lock(%{held_us: 4_000, released_by: :error, held_certain: false})]})
 
-      assert lane.status =~ "released by a rollback to a savepoint"
+      assert lane.status =~ "likely released by the error"
+      refute lane.arrow?
 
-      lane =
-        only_lane(%{
-          locks: [lock(%{held_us: 4_000})],
-          statements: statements.(statement(3, 7_000))
-        })
-
-      assert lane.status =~ "released earlier"
+      lost = lock(%{released_by: :transaction_end, held_certain: false})
+      assert only_lane(%{locks: [lost]}).status =~ "held up to 9.00 ms"
     end
 
     test "in an open transaction: no arrow, not 'so far'", %{statements: statements} do
       lane =
         only_lane(%{
           outcome: :open,
-          locks: [lock(%{held_us: 4_000})],
+          locks: [lock(%{held_us: 4_000, released_by: :error})],
           statements: statements.(statement(3, 5_000, %{error: "boom"}))
         })
 

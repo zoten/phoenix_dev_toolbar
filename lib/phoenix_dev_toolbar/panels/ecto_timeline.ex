@@ -260,12 +260,9 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
   # has been open.
   defp drawn(%{requested_us: requested, held_us: held, result: result} = lock, txn)
        when requested != nil and held != nil and result not in [:none, :failed] do
-    released_at = requested + lock.duration_us + held
-    last = last_end(txn)
-
-    case last != nil and released_at < last do
-      true -> {lock, released(txn, released_at)}
-      false -> {still_held(lock, open_for_us(txn)), nil}
+    case released(lock) do
+      nil -> {still_held(lock, open_for_us(txn)), nil}
+      why -> {lock, why}
     end
   end
 
@@ -276,31 +273,20 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
   defp still_held(lock, open),
     do: %{lock | held_us: max(open - lock.requested_us - lock.duration_us, lock.held_us)}
 
-  # Where the last captured statement ended, on the transaction's own axis.
-  defp last_end(%{partial: true}), do: nil
+  # Not proven: a savepoint the events do not show may have kept the lock.
+  defp released(%{released_by: :error, held_certain: false}),
+    do: "likely released by the error (a savepoint would have kept it)"
 
-  defp last_end(txn) do
-    case for(%{at: %DateTime{} = at} <- Map.get(txn, :statements, []), do: diff(at, txn.at)) do
-      [] -> txn.held_us
-      ends -> Enum.max(ends)
-    end
-  end
+  defp released(%{released_by: :rollback_to_savepoint, held_certain: false}),
+    do: "likely released by a rollback to a savepoint"
 
-  defp released(txn, released_at) do
-    at_release =
-      for %{at: %DateTime{} = at} = statement <- Map.get(txn, :statements, []),
-          diff(at, txn.at) == released_at,
-          do: statement
+  defp released(%{released_by: :error}), do: "released by the error"
 
-    cond do
-      Enum.any?(at_release, & &1.error) -> "released by the error"
-      Enum.any?(at_release, &savepoint?/1) -> "released by a rollback to a savepoint"
-      true -> "released earlier"
-    end
-  end
+  defp released(%{released_by: :rollback_to_savepoint}),
+    do: "released by a rollback to a savepoint"
 
-  defp savepoint?(%{sql: sql}) when is_binary(sql), do: sql =~ ~r/\A\s*rollback\s+to\b/i
-  defp savepoint?(_statement), do: false
+  defp released(%{released_by: :unlock}), do: "released by an unlock"
+  defp released(_lock), do: nil
 
   defp query_bar(_lock, nil, _offset), do: nil
   defp query_bar(%{requested_us: nil}, _span, _offset), do: nil
@@ -366,6 +352,10 @@ defmodule PhoenixDevToolbar.Panels.EctoTimeline do
 
   defp status(lock, %{outcome: :lost}),
     do: asked(lock) <> ", then held at least #{duration(lock.held_us)}"
+
+  # The session or the connection ended before the transaction could.
+  defp status(%{held_certain: false} = lock, _txn),
+    do: asked(lock) <> ", then held up to #{duration(lock.held_us)}"
 
   defp status(lock, _txn), do: asked(lock) <> ", then held #{duration(lock.held_us)}"
 

@@ -111,7 +111,7 @@ defmodule PhoenixDevToolbar.EctoTransactionsPanelTest do
              lane(begin, 1) <>
                "[data-pdt-mode=for_update][data-pdt-table=accounts][data-pdt-result=acquired]" <>
                "[data-pdt-requested-us='1000'][data-pdt-held-us='17000']",
-             "params [1]"
+             "id = 1"
            )
 
     assert has_element?(panel, lane(begin, 1), "FOR UPDATE")
@@ -238,15 +238,16 @@ defmodule PhoenixDevToolbar.EctoTransactionsPanelTest do
     [holder, _, _, waited] = seqs(page)
     panel = transactions_view(page)
 
-    assert has_element?(panel, "#pdt-figure-1-side-#{waited}", "query ##{waited}")
+    # Finding 1 is the FOR UPDATE outside a transaction itself.
+    assert has_element?(panel, "#pdt-figure-2-side-#{waited}", "query ##{waited}")
 
     assert has_element?(
              panel,
-             "#pdt-figure-1-#{waited}-lock-1",
+             "#pdt-figure-2-#{waited}-lock-1",
              "released as soon as it ended"
            )
 
-    assert has_element?(panel, "#pdt-figure-1-side-#{holder}")
+    assert has_element?(panel, "#pdt-figure-2-side-#{holder}")
   end
 
   test "60 locks: 12 lanes, then up to 50", %{page: page} do
@@ -485,9 +486,9 @@ defmodule PhoenixDevToolbar.EctoTransactionsPanelTest do
     [_, _, _, waited] = seqs(page)
     panel = transactions_view(page)
 
-    assert has_element?(panel, "#pdt-figure-1-#{waited}-lock-1", "query 90.0 ms")
+    assert has_element?(panel, "#pdt-figure-2-#{waited}-lock-1", "query 90.0 ms")
     # Asked at 111 ms of the 201 drawn, not at 11.
-    assert position(panel, "#pdt-figure-1-#{waited}-lock-1 [data-pdt-bar=asking]")["--l"] > 50
+    assert position(panel, "#pdt-figure-2-#{waited}-lock-1 [data-pdt-bar=asking]")["--l"] > 50
   end
 
   test "rows that cannot be compared get no letter", %{page: page} do
