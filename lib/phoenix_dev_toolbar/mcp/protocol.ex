@@ -32,7 +32,8 @@ defmodule PhoenixDevToolbar.Mcp.Protocol do
   @type opts :: [
           base_url: String.t(),
           server_version: String.t(),
-          max_result_bytes: pos_integer() | :infinity
+          max_result_bytes: pos_integer() | :infinity,
+          project_root: String.t() | nil
         ]
   @type response :: {pos_integer(), %{String.t() => term()} | nil}
 
@@ -161,7 +162,7 @@ defmodule PhoenixDevToolbar.Mcp.Protocol do
       "protocolVersion" => version,
       "capabilities" => capabilities(),
       "serverInfo" => server_info(opts),
-      "instructions" => @instructions
+      "instructions" => instructions(opts)
     })
   end
 
@@ -171,7 +172,7 @@ defmodule PhoenixDevToolbar.Mcp.Protocol do
     ok(id, %{
       "supportedVersions" => @supported,
       "capabilities" => capabilities(),
-      "instructions" => @instructions,
+      "instructions" => instructions(opts),
       "_meta" => %{@server_info_key => server_info(opts)}
     })
   end
@@ -229,6 +230,13 @@ defmodule PhoenixDevToolbar.Mcp.Protocol do
       "Method not found: " <> inspect(String.slice(method, 0, 60))
     )
   end
+
+  # The checkout goes in `instructions`, which clients hand to the model
+  # (`serverInfo` often stays in the client).
+  defp instructions(opts), do: @instructions <> checkout(Keyword.get(opts, :project_root))
+
+  defp checkout(nil), do: ""
+  defp checkout(root), do: " This server runs the checkout at #{root}."
 
   defp negotiate(requested) when requested in @legacy, do: requested
   defp negotiate(_requested), do: hd(@legacy)

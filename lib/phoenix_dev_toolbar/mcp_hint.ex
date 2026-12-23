@@ -1,12 +1,14 @@
 defmodule PhoenixDevToolbar.McpHint do
   @moduledoc false
   # One info line per boot with the MCP URL the browser's request reached, so
-  # an agent's `.mcp.json` can use an address the server listens on (ADR 15).
+  # an agent's `.mcp.json` can use an address the server listens on, and the
+  # checkout this server runs, to tell several dev servers apart (ADR 15).
   # Called from the plug for tracked requests: one `:persistent_term.get/2` once
   # the line is out. Never raises.
 
   require Logger
 
+  alias PhoenixDevToolbar.Collector
   alias PhoenixDevToolbar.Config
   alias PhoenixDevToolbar.Mcp.Endpoint
   alias PhoenixDevToolbar.OriginCheck
@@ -50,8 +52,13 @@ defmodule PhoenixDevToolbar.McpHint do
 
   defp message(conn, base_path) do
     url = Endpoint.base_url(conn, base_path) <> "/mcp"
-    "[phoenix_dev_toolbar] MCP at #{url}" <> loopback_note(conn)
+
+    "[phoenix_dev_toolbar] MCP at #{url}" <>
+      checkout_note(Collector.project_root()) <> loopback_note(conn)
   end
+
+  defp checkout_note(nil), do: ""
+  defp checkout_note(root), do: " for the checkout at #{root}"
 
   defp loopback_note(conn) do
     case loopback_ip(conn) do

@@ -34,6 +34,24 @@ defmodule PhoenixDevToolbar.CollectorTest do
 
   defp emit(metadata), do: :telemetry.execute(@event, %{}, metadata)
 
+  describe "project_root/0" do
+    test "is the Mix project's directory" do
+      attach_plugins()
+      assert Collector.project_root() == File.cwd!()
+    end
+
+    test "is nil without a Mix project" do
+      project = Mix.Project.pop()
+
+      try do
+        attach_plugins()
+        assert Collector.project_root() == nil
+      after
+        Mix.Project.push(project.name, project.file)
+      end
+    end
+  end
+
   test "ignores events from untracked processes", %{sid: sid} do
     Collector.attach([Echo])
 

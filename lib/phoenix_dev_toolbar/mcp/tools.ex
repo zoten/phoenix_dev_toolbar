@@ -43,7 +43,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       tool(
         "list_pages",
         "List captured pages",
-        "Lists the pages the toolbar captured, newest first, each with a panel_url. A request row lists its connected LiveView sessions in live_views (sid, view, path, started_at, events; at most 10, live_views_more when cut). Rows carry label (the actor, set by the app's label: config or ?pdt_label=name on a request); filter with label or view (newest page for a path or view: limit: 1). Rows leave out the owner pid unless verbose: true. Pass the request sid to the page tools: they cover its LiveViews, and a connected-mount sid reads as its page.",
+        "Lists the pages the toolbar captured, newest first, each with a panel_url. A request row lists its connected LiveView sessions in live_views (sid, view, path, started_at, events; at most 10, live_views_more when cut). Rows carry label (the actor, set by the app's label: config or ?pdt_label=name on a request); filter with label or view (newest page for a path or view: limit: 1). Rows leave out the owner pid unless verbose: true. Pass the request sid to the page tools: they cover its LiveViews, and a connected-mount sid reads as its page. project_root is the directory of the checkout the server runs (null when unknown). When several dev servers run, compare project_root with your working directory before trusting a result.",
         %{
           "path" => @path_prop,
           "path_prefix" => %{
@@ -81,7 +81,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       tool(
         "page_summary",
         "Summarize a page",
-        "A compact page at a glance: request, query count and time, N+1 findings, slowest queries and callbacks, errors. Query counts leave out framework noise (such as Phoenix.Ecto.CheckRepoStatus), counted in queries.noise. Items carry no SQL, params or assigns: pass verbose: true, or use page_queries and page_callbacks, for detail.",
+        "A compact page at a glance: request, query count and time, N+1 findings, slowest queries and callbacks, errors. Query counts leave out framework noise (such as Phoenix.Ecto.CheckRepoStatus), counted in queries.noise. Items carry no SQL, params or assigns: pass verbose: true, or use page_queries and page_callbacks, for detail. project_root is the directory of the checkout the server runs (null when unknown). When several dev servers run, compare project_root with your working directory before trusting a result.",
         %{
           "sid" => @sid_prop,
           "path" => @path_prop,
@@ -325,7 +325,9 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       filter = PageLookup.filter(path: path, path_prefix: prefix) ++ since ++ label_filter(label)
       pages = pages(filter, view, verbose, limit, offset)
 
-      {:ok, %{"pages" => Enum.map(pages, &Map.put(&1, :panel_url, panel_url(opts, &1.sid)))}}
+      rows = Enum.map(pages, &Map.put(&1, :panel_url, panel_url(opts, &1.sid)))
+
+      {:ok, %{"pages" => rows, "project_root" => project_root(opts)}}
     end
   end
 
@@ -338,7 +340,9 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
 
         summary ->
           {:ok,
-           summary |> drop_owner(:session, verbose) |> Map.put(:panel_url, panel_url(opts, sid))}
+           summary
+           |> drop_owner(:session, verbose)
+           |> Map.merge(%{panel_url: panel_url(opts, sid), project_root: project_root(opts)})}
       end
     end
   end
@@ -1017,6 +1021,8 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
     "No captured page at #{String.slice(path, 0, 200)}. list_pages shows the captured paths; " <>
       "a live patch keeps its LiveView's mount path. Captured data expires after 10 minutes."
   end
+
+  defp project_root(opts), do: Keyword.get(opts, :project_root)
 
   defp panel_url(opts, sid), do: Keyword.get(opts, :base_url, "") <> "/panel?sid=" <> sid
 end

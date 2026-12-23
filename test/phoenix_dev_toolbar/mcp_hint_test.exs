@@ -60,6 +60,25 @@ defmodule PhoenixDevToolbar.McpHintTest do
     refute hit(page()) =~ "MCP at"
   end
 
+  test "the line names the checkout the server runs from" do
+    assert hit(page()) =~
+             "MCP at http://localhost:4000/__pdt/mcp for the checkout at #{File.cwd!()}"
+  end
+
+  test "without a Mix project the line names no checkout" do
+    project = Mix.Project.pop()
+
+    try do
+      PhoenixDevToolbar.PageHelpers.attach_plugins()
+      log = hit(page())
+      assert log =~ "MCP at http://localhost:4000/__pdt/mcp"
+      refute log =~ "checkout"
+    after
+      Mix.Project.push(project.name, project.file)
+      PhoenixDevToolbar.PageHelpers.attach_plugins()
+    end
+  end
+
   test "port 80 is left out of the URL" do
     conn = Map.merge(page(), %{port: 80})
     assert hit(conn) =~ "MCP at http://localhost/__pdt/mcp"

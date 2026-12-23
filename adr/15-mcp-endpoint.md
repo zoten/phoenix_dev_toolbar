@@ -33,7 +33,8 @@ dependency: JSON goes through `Phoenix.json_library/0`.
   these IPv4 and IPv6 addresses and CIDR ranges (an agent in a container or a
   VM, another device). An invalid entry logs one boot warning and is ignored.
 - `[clients: :any]`: any peer, proxy headers included, with a boot warning:
-  anyone who reaches the dev server can read the captured data.
+  anyone who reaches the dev server can read the captured data, and the server's
+  project directory on disk (see Which checkout).
 - `max_result_bytes:` sits in the same keyword (`[clients: :any, max_result_bytes: 30_000]`, or
   alone): the cap on a tool result, a positive integer or `:infinity` (no cap),
   default 60_000 (see Results). A bad value logs one boot warning and counts as
@@ -66,6 +67,23 @@ get 400 `-32600`. The request is untracked: the endpoint's own reads are never
 recorded. An unexpected exception becomes a 500 with `-32603`, logged once,
 never a crash of the host's request process.
 
+**Which checkout.** With one dev server per checkout, each on its own port, an
+answer must say which code it measured. `Collector.project_root/0` is the
+directory of the Mix project's file, read once at attach (the umbrella's
+directory, not its apps; `nil` without a Mix project). It is given in:
+
+- `instructions` of `initialize` and `server/discover`, ending in "This server
+  runs the checkout at <root>." (nothing when `nil`): clients pass
+  `instructions` to the model, while `serverInfo` often stays in the client;
+- `project_root` in the results of `list_pages` and `page_summary` (`null` when
+  `nil`), whose descriptions tell an agent to compare it with its working
+  directory when several dev servers run. It is not a list, so the size cap
+  never cuts it;
+- the boot log line with the MCP URL.
+
+The path is shown to every client `mcp:` admits, so `clients: :any` exposes it
+to anyone who reaches the dev server.
+
 **Protocol versions.** Both eras on one endpoint:
 
 - 2025-03-26, 2025-06-18, 2025-11-25: the `initialize` handshake. The server
@@ -91,8 +109,8 @@ the default resolve to the request too. `list_pages` with both `path` and
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `list_pages` | `path`, `path_prefix`, `label` (exact actor label, ADR 13), `view` (exact module name as `inspect/1` prints it, at most 256 bytes, compared as a string, never an atom: matches a row's own `view` or one of its `live_views`; applied before `offset` and `limit`), `verbose` (boolean, false: keeps `owner`), `since` (a captured sid or ISO 8601 time: only later pages; a sid no longer in the Store is a tool error naming `started_at` as the fallback), `limit` (1..50, 10), `offset` | `pages`, newest first, each with `started_at` (ISO 8601), `label` (the actor, nil when none) and `panel_url`; the `owner` pid string of rows and `live_views` only with `verbose`; a connected mount is part of its request's page, not a page of its own: a request row lists its connected LiveView sessions in `live_views` (`sid`, `view`, `path`, `label`, `started_at`, `events`; oldest first, at most 10, `live_views_more` counts the cut). Only the connected mounts the page tools read with the request sid are listed; a navigated LiveView (its parent is a LiveView) is its own row. One Store read serves all rows (`Report.sessions_in/2` over it) |
-| `page_summary` | `sid`, `path`, `verbose` (boolean, false) | `Report.summary/2` (compact items unless `verbose`; `session.owner` only with `verbose`) plus `panel_url` |
+| `list_pages` | `path`, `path_prefix`, `label` (exact actor label, ADR 13), `view` (exact module name as `inspect/1` prints it, at most 256 bytes, compared as a string, never an atom: matches a row's own `view` or one of its `live_views`; applied before `offset` and `limit`), `verbose` (boolean, false: keeps `owner`), `since` (a captured sid or ISO 8601 time: only later pages; a sid no longer in the Store is a tool error naming `started_at` as the fallback), `limit` (1..50, 10), `offset` | `project_root` (see Which checkout) and `pages`, newest first, each with `started_at` (ISO 8601), `label` (the actor, nil when none) and `panel_url`; the `owner` pid string of rows and `live_views` only with `verbose`; a connected mount is part of its request's page, not a page of its own: a request row lists its connected LiveView sessions in `live_views` (`sid`, `view`, `path`, `label`, `started_at`, `events`; oldest first, at most 10, `live_views_more` counts the cut). Only the connected mounts the page tools read with the request sid are listed; a navigated LiveView (its parent is a LiveView) is its own row. One Store read serves all rows (`Report.sessions_in/2` over it) |
+| `page_summary` | `sid`, `path`, `verbose` (boolean, false) | `Report.summary/2` (compact items unless `verbose`; `session.owner` only with `verbose`) plus `panel_url` and `project_root` |
 | `page_queries` | `sid`, `path`, `limit` (1..200, 50), `offset` (non-negative, 0: rows skipped after filters, sort and `group_by`, before `limit`), `sort` (`order`, `slowest`; checked, then ignored with `group_by`), filters `callback`, `event` (strings), `span`, `seq_from`, `seq_to` (non-negative integers), `verbose` (false), `group_by` (`caller`, `origin`, `callback`, `sql`; anything else is a tool error) | `sid`, `panel_url`, `total` (filtered rows), `returned`, `queries`; with `group_by`, `groups` instead of `queries` (`Report.query_groups/3`: `key` (for `callback`: owner, callback and event, ` (dead render)` for the request's own render, such as `DemoWeb.PageLive handle_event "save"`), `count`, `total_us`, `n_plus_one`, `sql`), `limit` and `total` counting groups, `queries_total` the queries grouped, noise left out. Compact rows by default: `seq`, `sid`, `span`, `callback`, `event`, `origin`, `caller`, `duration_us`, `rows`, `source`, `n_plus_one?`, `noise`, `error`, `sql` cut to 160 bytes on a UTF-8 boundary and `sql_truncated`; `verbose: true` returns the full rows (params, times, stacktrace, timestamp, whole SQL; ADR 13) |
 | `page_callbacks` | `sid`, `path`, `limit`, `offset`, `sort` as `page_queries`, filters `callback` and `event` (no compact mode) | `sid`, `panel_url`, `total`, `returned`, `callbacks`; inferred entries have `duration_us: null` (stated in the tool description) and `sort: "slowest"` puts every null duration last |
 | `page_n_plus_one` | `sid`, `path` | `sid`, `panel_url`, `n_plus_one`, each group with `ran_in` and `callers` (ADR 13) |
@@ -224,7 +242,8 @@ upgrade.
   Code). The README and `guides/agent-setup.md` say so, with the LAN address and
   `${PHX_IP:-127.0.0.1}` URL forms. The same applies to an address the server does not listen on
   (a `.mcp.json` URL with `${PHX_IP}` against a 127.0.0.1 bind). The first tracked
-  request per boot logs one info line with the MCP URL the browser reached, plus
+  request per boot logs one info line with the MCP URL the browser reached and
+  the checkout's directory, plus
   a note when the endpoint's `http: [ip: ...]` is loopback (one
   `:persistent_term` read per request afterwards; nothing when `mcp: false`).
 - The cap measures the text block only: a client on 2025-06-18 or later also

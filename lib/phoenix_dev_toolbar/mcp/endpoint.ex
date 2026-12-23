@@ -155,7 +155,8 @@ defmodule PhoenixDevToolbar.Mcp.Endpoint do
     opts = [
       base_url: base_url(conn, base_path),
       server_version: server_version(),
-      max_result_bytes: Config.mcp_max_result_bytes()
+      max_result_bytes: Config.mcp_max_result_bytes(),
+      project_root: Collector.project_root()
     ]
 
     {status, body} = run(message, headers, opts)

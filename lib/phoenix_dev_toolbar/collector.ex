@@ -43,6 +43,7 @@ defmodule PhoenixDevToolbar.Collector do
   @attached_key {Collector, :attached}
   @routes_key {Collector, :routes}
   @host_roots_key {Collector, :host_roots}
+  @project_root_key {Collector, :project_root}
   @stack_args_key {Collector, :stack_args}
 
   @doc """
@@ -90,6 +91,29 @@ defmodule PhoenixDevToolbar.Collector do
 
   defp under?(path, root), do: String.starts_with?(path, root <> "/")
 
+  # The checkout the server runs from: the directory of the Mix project's file,
+  # so the umbrella's own for an umbrella. `nil` when no Mix project is loaded
+  # or the path is not text.
+  defp resolve_project_root do
+    case Code.ensure_loaded?(Mix.Project) and Mix.Project.get() do
+      mix when is_atom(mix) and mix not in [nil, false] -> project_dir()
+      _none -> nil
+    end
+  rescue
+    _ -> nil
+  catch
+    _kind, _reason -> nil
+  end
+
+  defp project_dir do
+    dir = Mix.Project.project_file() |> Path.dirname() |> Path.expand()
+
+    case String.valid?(dir) do
+      true -> dir
+      false -> nil
+    end
+  end
+
   # The Mix project's directory, or an umbrella's app directories. From an
   # umbrella child's directory only that child counts. `nil` when no Mix
   # project is loaded.
@@ -120,6 +144,14 @@ defmodule PhoenixDevToolbar.Collector do
   end
 
   @doc """
+  The directory of the Mix project the server runs, as found by the last
+  `attach/1`: for an umbrella, the umbrella's directory. `nil` without a Mix
+  project. MCP answers and the boot log line name it (ADR 15).
+  """
+  @spec project_root() :: String.t() | nil
+  def project_root, do: :persistent_term.get(@project_root_key, nil)
+
+  @doc """
   Attaches handlers for `plugins` (`Config.plugins/0` entries, or bare modules),
   replacing any previous attachment. Runs each plugin's `init/1` here: a plugin
   whose `init/1` or `telemetry_events/1` fails is logged and left out.
@@ -130,6 +162,7 @@ defmodule PhoenixDevToolbar.Collector do
   defp do_attach(plugins) do
     do_detach()
     :persistent_term.put(@host_roots_key, resolve_host_roots())
+    :persistent_term.put(@project_root_key, resolve_project_root())
 
     :persistent_term.put(
       @stack_args_key,
