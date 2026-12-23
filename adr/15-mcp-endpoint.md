@@ -33,7 +33,8 @@ dependency: JSON goes through `Phoenix.json_library/0`.
   these IPv4 and IPv6 addresses and CIDR ranges (an agent in a container or a
   VM, another device). An invalid entry logs one boot warning and is ignored.
 - `[clients: :any]`: any peer, proxy headers included, with a boot warning:
-  anyone who reaches the dev server can read the captured data.
+  anyone who reaches the dev server can read the captured data, and the server's
+  project directory on disk (see Which checkout).
 - `max_result_bytes:` sits in the same keyword (`[clients: :any, max_result_bytes: 30_000]`, or
   alone): the cap on a tool result, a positive integer or `:infinity` (no cap),
   default 60_000 (see Results). A bad value logs one boot warning and counts as
@@ -66,6 +67,23 @@ get 400 `-32600`. The request is untracked: the endpoint's own reads are never
 recorded. An unexpected exception becomes a 500 with `-32603`, logged once,
 never a crash of the host's request process.
 
+**Which checkout.** With one dev server per checkout, each on its own port, an
+answer must say which code it measured. `Collector.project_root/0` is the
+directory of the Mix project's file, read once at attach (the umbrella's
+directory, not its apps; `nil` without a Mix project). It is given in:
+
+- `instructions` of `initialize` and `server/discover`, ending in "This server
+  runs the checkout at <root>." (nothing when `nil`): clients pass
+  `instructions` to the model, while `serverInfo` often stays in the client;
+- `project_root` in the results of `list_pages` and `page_summary` (`null` when
+  `nil`), whose descriptions tell an agent to compare it with its working
+  directory when several dev servers run. It is not a list, so the size cap
+  never cuts it;
+- the boot log line with the MCP URL.
+
+The path is shown to every client `mcp:` admits, so `clients: :any` exposes it
+to anyone who reaches the dev server.
+
 **Protocol versions.** Both eras on one endpoint:
 
 - 2025-03-26, 2025-06-18, 2025-11-25: the `initialize` handshake. The server
@@ -91,17 +109,20 @@ the default resolve to the request too. `list_pages` with both `path` and
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `list_pages` | `path`, `path_prefix`, `label` (exact actor label, ADR 13), `view` (exact module name as `inspect/1` prints it, at most 256 bytes, compared as a string, never an atom: matches a row's own `view` or one of its `live_views`; applied before `offset` and `limit`), `verbose` (boolean, false: keeps `owner`), `since` (a captured sid or ISO 8601 time: only later pages; a sid no longer in the Store is a tool error naming `started_at` as the fallback), `limit` (1..50, 10), `offset` | `pages`, newest first, each with `started_at` (ISO 8601), `label` (the actor, nil when none) and `panel_url`; the `owner` pid string of rows and `live_views` only with `verbose`; a connected mount is part of its request's page, not a page of its own: a request row lists its connected LiveView sessions in `live_views` (`sid`, `view`, `path`, `label`, `started_at`, `events`; oldest first, at most 10, `live_views_more` counts the cut). Only the connected mounts the page tools read with the request sid are listed; a navigated LiveView (its parent is a LiveView) is its own row. One Store read serves all rows (`Report.sessions_in/2` over it) |
-| `page_summary` | `sid`, `path`, `verbose` (boolean, false) | `Report.summary/2` (compact items unless `verbose`; `session.owner` only with `verbose`) plus `panel_url` |
-| `page_queries` | `sid`, `path`, `limit` (1..200, 50), `offset` (non-negative, 0: rows skipped after filters, sort and `group_by`, before `limit`), `sort` (`order`, `slowest`; checked, then ignored with `group_by`), filters `callback`, `event` (strings), `span`, `seq_from`, `seq_to` (non-negative integers), `verbose` (false), `group_by` (`caller`, `origin`, `callback`, `sql`; anything else is a tool error) | `sid`, `panel_url`, `total` (filtered rows), `returned`, `queries`; with `group_by`, `groups` instead of `queries` (`Report.query_groups/3`: `key` (for `callback`: owner, callback and event, ` (dead render)` for the request's own render, such as `DemoWeb.PageLive handle_event "save"`), `count`, `total_us`, `n_plus_one`, `sql`), `limit` and `total` counting groups, `queries_total` the queries grouped, noise left out. Compact rows by default: `seq`, `sid`, `span`, `callback`, `event`, `origin`, `caller`, `duration_us`, `rows`, `source`, `n_plus_one?`, `noise`, `error`, `sql` cut to 160 bytes on a UTF-8 boundary and `sql_truncated`; `verbose: true` returns the full rows (params, times, stacktrace, timestamp, whole SQL; ADR 13) |
-| `page_callbacks` | `sid`, `path`, `limit`, `offset`, `sort` as `page_queries`, filters `callback` and `event` (no compact mode) | `sid`, `panel_url`, `total`, `returned`, `callbacks`; inferred entries have `duration_us: null` (stated in the tool description) and `sort: "slowest"` puts every null duration last |
+| `list_pages` | `path`, `path_prefix`, `label` (exact actor label, ADR 13), `view` (exact module name as `inspect/1` prints it, at most 256 bytes, compared as a string, never an atom: matches a row's own `view` or one of its `live_views`; applied before `offset` and `limit`), `verbose` (boolean, false: keeps `owner`), `since` (a captured sid or ISO 8601 time: only later pages; a sid no longer in the Store is a tool error naming `started_at` as the fallback), `limit` (1..50, 10), `offset` | `project_root` (see Which checkout) and `pages`, newest first, each with `started_at` (ISO 8601), `label` (the actor, nil when none) and `panel_url`; the `owner` pid string of rows and `live_views` only with `verbose`; a connected mount is part of its request's page, not a page of its own: a request row lists its connected LiveView sessions in `live_views` (`sid`, `view`, `path`, `label`, `started_at`, `events`; oldest first, at most 10, `live_views_more` counts the cut). Only the connected mounts the page tools read with the request sid are listed; a navigated LiveView (its parent is a LiveView) is its own row. One Store read serves all rows (`Report.sessions_in/2` over it) |
+| `page_summary` | `sid`, `path`, `verbose` (boolean, false) | `Report.summary/2` (compact items unless `verbose`; `session.owner` only with `verbose`) plus `panel_url` and `project_root`; query counts leave out transaction statements, in `queries.transactions` (ADR 08) |
+| `page_queries` | `sid`, `path`, `limit` (1..200, 50), `offset` (non-negative, 0: rows skipped after filters, sort and `group_by`, before `limit`), `sort` (`order`, `slowest`; checked, then ignored with `group_by`), filters `callback`, `event` (strings), `span`, `seq_from`, `seq_to` (non-negative integers), `verbose` (false), `group_by` (`caller`, `origin`, `callback`, `sql`; anything else is a tool error) | `sid`, `panel_url`, `total` (filtered rows), `returned`, `queries`; with `group_by`, `groups` instead of `queries` (`Report.query_groups/3`: `key` (for `callback`: owner, callback and event, ` (dead render)` for the request's own render, such as `DemoWeb.PageLive handle_event "save"`), `count`, `total_us`, `n_plus_one`, `sql`), `limit` and `total` counting groups, `queries_total` the queries grouped, noise and transaction statements left out. Compact rows by default: `seq`, `sid`, `span`, `callback`, `message` (the traced message's tag, else null), `event`, `origin`, `caller`, `duration_us`, `rows`, `source`, `n_plus_one?`, `noise`, `transaction`, `error`, `sql` cut to 160 bytes on a UTF-8 boundary and `sql_truncated`; `verbose: true` returns the full rows (params, times, stacktrace, timestamp, whole SQL; ADR 13) |
+| `page_callbacks` | `sid`, `path`, `limit`, `offset`, `sort` as `page_queries`, filters `callback` and `event` (no compact mode) | `sid`, `panel_url`, `total`, `returned`, `callbacks`; with traced messages (ADR 19) they are entries with `message` and a duration; inferred entries have `duration_us: null` (stated in the tool description) and `sort: "slowest"` puts every null duration last |
+| `page_interaction` | `sid`, `path`, `event` (string; default: the newest `handle_event`), `quiet_ms` (integer 50..10000, 500) | `Report.interaction/2` (ADR 13, which may wait 1 s for a busy LiveView) with `sid` the page's and `panel_url`. No matching event is a tool error listing at most 10 captured event names, or saying that a curl or dead render capture has none. The description starts with the steps (trigger once, wait a second, call, follow `reason`), then says what each bucket means, what tracing adds (ADR 19), what makes a test count differ (seed data, caches, job settings such as Oban inline, the dead render, async work the test does not wait for) and what stays invisible |
+| `page_transactions` | `sid`, `path`, `limit` (1..100, 20), `offset`, `sort` (`time`, `longest`, `idle`), `locks_only`, `verbose` (false) | `sid`, `panel_url`, `total`, `returned`, `findings` (`Report.lock_findings/2`, at most 20), `findings_total`, `note` (what was read and is not seen) and `transactions` (`Report.transactions/2`, ADR 20). Compact: no statements, lock `sql` and `rows` cut to 160 bytes, the first 30 locks plus those a finding names (`locks_total`) |
+| `lock_conflicts` | `since` (as `recent_errors`), `limit` (1..50, 20), `offset`, `verbose` (false) | `total`, `returned`, `note`, `conflicts` (`Report.lock_conflicts/1`, most severe first), each side with its `panel_url`; compact: 10 locks a side plus those the finding names |
 | `page_n_plus_one` | `sid`, `path` | `sid`, `panel_url`, `n_plus_one`, each group with `ran_in` and `callers` (ADR 13) |
 | `page_telemetry` | `sid`, `path`, `limit` (1..200, 50), `offset`, `sort` as `page_queries`, filters `name` (a part of the dotted name) and `kind` (`span`, `exception`, `point`; anything else is a tool error) | `sid`, `panel_url`, `total`, `returned`, `events` (`Report.telemetry/2`, ADR 18); empty when the opt-in Telemetry plugin is not configured |
 | `page_errors` | `sid`, `path`, `limit` (1..100, 20), `offset` | `sid`, `panel_url`, `total`, `returned`, `errors` (a span that raised has `source: telemetry`, ADR 18) |
 | `recent_errors` | `since` (a captured sid: errors after that page started, never its own sessions; or ISO 8601 time; same parsing and errors as `list_pages`), `limit` (1..100, 20), `offset` | `total`, `returned`, `errors` (`Report.recent_errors/1`, newest first), each with `page_sid` (the root: a connected mount reads as its request) and a `panel_url` to that page |
 | `page_report` | `sid`, `path` | `sid`, `panel_url`, `markdown` (`Report.markdown/2`) as `structuredContent`; the text block is the Markdown itself, not JSON |
 | `page_assigns_shape` | `sid`, `path`, `offset` (entries skipped) | `sid`, `view`, `live_view_sid` and `live_view_path` (the LiveView actually read: live navigation can make it a later one than the page's path), `panel_url`, `total_words`, `omitted`, `assigns` (at most 100, largest first, by `:erts_debug.flat_size/1` words of the untruncated value): `key` (inspect string), `type` (`list`, `map`, `struct Mod`, `binary`, ...), `length` (lists and maps), `words`, `stream?`. No values; each stream is its own entry, and a stream's words are what the server holds (its items live in the client). The LiveView is the page's newest one (a request page: its connected mount). Without `sid`, a newest capture whose LiveView is not alive (a dead render, a curl, a closed tab) yields to the newest page at the same path with a live LiveView, and `note` names both sids. `warning` when the LiveView read has another path than the page (live navigation). Tool errors: "the page has no LiveView" (a dead render only) is told apart from "the LiveView is gone" (tab closed or navigated away: open the page in a browser) |
-| `compare_pages` | `before` (a captured sid, required), `after` (a captured sid) or `path` (the newest page at that path started after `before`; default: `before`'s path), not both | `Report.compare/3` (a connected mount reads as its request; `warning` when the sides differ in kind, session count or path), each side with its `panel_url` (`before.panel_url`, `after.panel_url`); no page after `before` is a tool error asking to reload the page, and an `after` older than `before` is a tool error |
+| `compare_pages` | `before` (a captured sid, required), `after` (a captured sid) or `path` (the newest page at that path started after `before`; default: `before`'s path), not both | `Report.compare/3` (a connected mount reads as its request; `warning` when the sides differ in kind, session count or path, or only one has traced messages), each side with its `panel_url` (`before.panel_url`, `after.panel_url`); no page after `before` is a tool error asking to reload the page, and an `after` older than `before` is a tool error |
 
 `panel_url` is absolute, built from the request's scheme, host and port (the
 port left out for 80 and 443): `http://localhost:4000/__pdt/panel?sid=...`, so the agent can hand it to the
@@ -109,8 +130,8 @@ developer. `path` and `path_prefix` are at most 2048 bytes.
 
 Every tool takes `max_bytes` (non-negative integer; `0` means no cap), this call's
 cap instead of `max_result_bytes:`: it can raise or lower it, the configured
-value is a default, not a ceiling. `page_summary`, `page_report`, `compare_pages` and
-`page_n_plus_one` take `max_bytes` but no `offset`. A cut result carries `truncated: true`, `hint` and,
+value is a default, not a ceiling. `page_summary`, `page_report`, `compare_pages`,
+`page_n_plus_one` and `page_interaction` take `max_bytes` but no `offset`. A cut result carries `truncated: true`, `hint` and,
 on the row tools, `next_offset` (see Results).
 
 Results come as `structuredContent` and as the same JSON in a text block, except
@@ -153,7 +174,8 @@ must match `\A[A-Za-z0-9_-]{1,64}\z`.
 prompt, `audit_page(path)`: `path` is required, a non-empty string of at most
 2048 bytes, only interpolated into the text. It returns one user message that
 walks `page_summary`, `page_n_plus_one`, `page_queries` (slowest),
-`page_errors` and, for a LiveView, `page_assigns_shape`, asks for findings with
+`page_errors`, for a LiveView `page_assigns_shape` and, for a page that writes,
+`page_transactions` and `lock_conflicts`, asks for findings with
 the `panel_url`, and explains the check loop (`compare_pages`, `recent_errors`
 with the sid). An unknown prompt or a bad `path` is `-32602`; on 2026-07-28
 `prompts/get` also needs the `Mcp-Name` header to match `name`.
@@ -224,7 +246,8 @@ upgrade.
   Code). The README and `guides/agent-setup.md` say so, with the LAN address and
   `${PHX_IP:-127.0.0.1}` URL forms. The same applies to an address the server does not listen on
   (a `.mcp.json` URL with `${PHX_IP}` against a 127.0.0.1 bind). The first tracked
-  request per boot logs one info line with the MCP URL the browser reached, plus
+  request per boot logs one info line with the MCP URL the browser reached and
+  the checkout's directory, plus
   a note when the endpoint's `http: [ip: ...]` is loopback (one
   `:persistent_term` read per request afterwards; nothing when `mcp: false`).
 - The cap measures the text block only: a client on 2025-06-18 or later also

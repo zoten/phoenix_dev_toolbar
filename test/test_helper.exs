@@ -28,7 +28,9 @@ postgres? =
 
       Application.put_env(:phoenix_dev_toolbar, DemoWeb.PostgresRepo,
         url: url,
-        pool_size: 1,
+        # The lock tests (ADR 20) need connections that block each other.
+        pool_size: 4,
+        stacktrace: true,
         after_connect: {Postgrex, :query!, ["SET search_path TO #{schema}", []]}
       )
 

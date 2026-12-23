@@ -156,11 +156,17 @@ defmodule PhoenixDevToolbar.Shell do
       }
   end
 
+  @doc "The id of the tab showing what is recorded under the plugin id `id`."
+  # Traced messages have their own id for their own cap (ADR 19).
+  @spec tab_id(atom()) :: String.t()
+  def tab_id(:live_view_message), do: "live_view"
+  def tab_id(id), do: Atom.to_string(id)
+
   @doc "Events grouped by the tab they go to, oldest first; others are dropped."
   @spec route(t(), [Event.t()]) :: %{String.t() => [Event.t()]}
   def route(%Shell{tab_ids: tab_ids}, events) do
     events
-    |> Enum.group_by(&Atom.to_string(&1.plugin))
+    |> Enum.group_by(&tab_id(&1.plugin))
     |> Map.filter(fn {id, _events} -> MapSet.member?(tab_ids, id) end)
   end
 

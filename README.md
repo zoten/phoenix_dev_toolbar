@@ -20,6 +20,7 @@ you are working on.
 - **Request tab**: the routed request, its route, status and duration, and exceptions with the stacktrace.
 - **Ecto tab**: every query with its params (values under sensitive key names are redacted, positional params are not: see `redact:`), timings (total, queue, query, decode) and origin, attributed to the request, the LiveView callback or the `Task` that ran it. Framework queries that run on every dev request (`Phoenix.Ecto.CheckRepoStatus`) are dimmed and left out of the count.
 - **N+1 detection**: the same query from the same origin repeated 5 times in one callback is flagged (the threshold is configurable). Through `Report` and MCP, each group names the callbacks it repeated in and its callers: the LiveView, controller or `on_mount` frame above the Repo call.
+- **Transactions and locks**: each transaction on a time axis, with its locks in the order they were taken (`FOR UPDATE` and friends, advisory locks, and those an `UPDATE` or `DELETE` takes without saying so), how long each was held and the time spent with no SQL running. Deadlocks, likely waits, locks taken in opposite orders and a `FOR UPDATE` outside a transaction are explained in a sentence, with both transactions drawn together. Locks are read for Postgres repos.
 - **EXPLAIN**: one click on a SELECT, run in a transaction that is rolled back, never `EXPLAIN ANALYZE`.
 - **JSON export** of the page's queries, short or with EXPLAIN plans, and **Copy as Markdown** of the whole page report, ready to paste into an issue or an agent chat.
 - **LiveView tab**: lifecycle timings (`mount`, `handle_params`, `handle_event`, `render`), assigns with a diff per event, an event log that includes client `phx:` events, and the component tree.
@@ -48,13 +49,17 @@ you are working on.
 
 ![EXPLAIN and query details](media/explain.png)
 
+**Transactions: a deadlock, with both sides on one time axis**
+
+![Two transactions that lock the same two rows in opposite order](media/transactions.png)
+
 **A failing query**
 
 ![A failing query](media/query-error.png)
 
-**LiveView profiler: a slow handle_event**
+**LiveView profiler: a slow handle_event, and timed messages**
 
-![LiveView profiler: a slow handle_event](media/liveview-profiler.png)
+![LiveView profiler: a slow handle_event, a handle_info and a handle_async](media/liveview-profiler.png)
 
 **Assigns, redacted, with the last change highlighted**
 
@@ -137,6 +142,8 @@ config :phoenix_dev_toolbar,
   plugins: [:defaults, {MyApp.Toolbar.Jobs, queues: [:default]}],
   # The Ecto tab flags an N+1 at 5 repeats in one callback: change it, or false
   # plugins: [:defaults, {PhoenixDevToolbar.Plugins.Ecto, n_plus_one: 10}],
+  # Time every handle_info and handle_async of a page (OTP 27+, off by default):
+  # plugins: [:defaults, {PhoenixDevToolbar.Plugins.LiveView, trace_messages: true}],
   # The Process tab reads the page's LiveView every second (60 points kept) and
   # its links and monitors every 5 seconds, only while the tab is open:
   # plugins: [:defaults, {PhoenixDevToolbar.Plugins.Process, sample_ms: 1000, samples: 60, relations_ms: 5000}],
@@ -165,6 +172,9 @@ config :phoenix_dev_toolbar,
   # mcp: [clients: ["192.168.1.0/24"]],
   # Cap on one MCP result, in bytes (default 60_000; :infinity for none)
   # mcp: [max_result_bytes: 60_000],
+  # false captures pages without showing the bar (screenshots, agents): the panel
+  # and MCP still work, see "Hiding the bar, or turning it off"
+  # inject: false,
   # The toolbar makes room so the page scrolls clear of it; false lets it overlap
   # (the dock menu's toggle overrides this per browser)
   reserve_space: true,
@@ -213,9 +223,18 @@ unless you set `config :phoenix_dev_toolbar, enabled: true`. For a custom Mix en
 is not compiled there when declared `only: :dev`, so list that env too
 (`only: [:dev, :local]`) AND set `enabled: true`.
 
-### Turning it off for one run
+### Hiding the bar, or turning it off
 
-Keep the dependency and the plug, and drive `enabled` from an environment variable:
+To take the bar out of the page (clean screenshots, an agent driving a browser) and keep everything else, turn off the injection only:
+
+```elixir
+# config/dev.exs
+config :phoenix_dev_toolbar, inject: System.get_env("DEV_TOOLBAR_BAR") != "0"
+```
+
+With `DEV_TOOLBAR_BAR=0 mix phx.server` the app's HTML is untouched, while pages are still captured: `Report`, the MCP server and the panel at `/__pdt/panel` work as usual. What needs the script in the page is off: the bar, the element inspector and the client side `phx:` event log.
+
+To turn off capture as well, drive `enabled` instead (agents then lose the MCP server too):
 
 ```elixir
 # config/dev.exs
@@ -240,17 +259,23 @@ Report.latest(path: "/posts") |> Report.n_plus_one()
 
 It sees what the panel sees, for as long as the toolbar keeps it (10 minutes by default). A separate `mix run` starts another VM with nothing captured.
 
+Agents that take screenshots can set `inject: false` rather than disabling the toolbar: see "Hiding the bar, or turning it off".
+
 Agents that drive a browser can open the panel in a tab of its own: `/__pdt/panel?path=/posts` shows the newest `/posts` page, `/__pdt/panel` the newest page. Its rows carry `data-pdt-*` attributes with raw values (microseconds, counts, sids), listed in the `PhoenixDevToolbar.Plug` docs.
 
 ### MCP server
 
-The toolbar is also an MCP server, at `http://localhost:4000/__pdt/mcp` while your dev server runs. Its read-only tools (`list_pages`, `page_summary`, `page_queries`, `page_callbacks`, `page_n_plus_one`, `page_telemetry`, `page_errors`, `recent_errors`, `page_report`, `page_assigns_shape`, `compare_pages`) return the same data as `Report`, and the `audit_page` prompt runs a whole audit of one page. It is on whenever the toolbar is, answers only clients on this machine (no proxy), and `config :phoenix_dev_toolbar, mcp: false` turns it off.
+The toolbar is also an MCP server, at `http://localhost:4000/__pdt/mcp` while your dev server runs. Its read-only tools (`list_pages`, `page_summary`, `page_queries`, `page_transactions`, `lock_conflicts`, `page_interaction`, `page_callbacks`, `page_n_plus_one`, `page_telemetry`, `page_errors`, `recent_errors`, `page_report`, `page_assigns_shape`, `compare_pages`) return the same data as `Report`, and the `audit_page` prompt runs a whole audit of one page. It is on whenever the toolbar is, answers only clients on this machine (no proxy), and `config :phoenix_dev_toolbar, mcp: false` turns it off.
 
 Check it with a ping, which answers a JSON result:
 
 ```sh
 curl -s -X POST -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' http://localhost:4000/__pdt/mcp
 ```
+
+To know what one click costs, trigger it alone in a browser, wait a second with the page open, and call `page_interaction` (`event: "save"`). It counts the queries of the callback, of the tasks it started, of the renders after it and of the `handle_info` and `handle_async` that follow, and says with `usable` and `reason` whether the number can serve as a query budget. With `trace_messages: true` on the LiveView plugin (OTP 27+), each `handle_info` and `handle_async` is timed and named, and the `handle_async` of the click's own tasks count as certain.
+
+For a deadlock, a lock timeout or a page that blocks others, start from `lock_conflicts`: it reads every captured page, since the other side is usually another tab or user. `page_transactions` then lists one page's transactions and their locks in order. Each finding says whether it is `certain` or inferred, and background jobs or other nodes are not seen.
 
 Without an MCP client (a subagent, a script), call the tools with `curl` and read the JSON text with `jq`. Load the page first: that is a dead render, with no connected mount and no LiveView events. Brief subagents with this recipe:
 
@@ -294,7 +319,19 @@ url = "http://localhost:4000/__pdt/mcp"
 
 Claude Code asks once to approve a server from the project's `.mcp.json`; `/mcp` shows whether it is connected. Older Codex releases also need `experimental_use_rmcp_client = true` for HTTP servers.
 
-MCP clients connect when the agent starts. If the dev server was not running then, the tools fail with a refused connection (`ECONNREFUSED`) until the client reconnects, even after the server is up: start the dev server first, or reconnect it from the agent (`/mcp` in Claude Code). A dev server restart drops the connection the same way.
+MCP clients connect when the agent starts. Claude Code retries a refused connection for a few seconds, then gives up until you reconnect it (`/mcp`), even once the server is up; other clients may not retry at all. Start the dev server first, or reconnect after starting it.
+
+#### Several checkouts, one dev server each
+
+With a dev server per git worktree or checkout, each on its own `PORT`, one `.mcp.json` serves them all: Claude Code expands variables in the URL.
+
+```json
+{"mcpServers": {"phoenix-dev-toolbar": {"type": "http", "url": "http://localhost:${PORT:-4000}/__pdt/mcp"}}}
+```
+
+Start the agent with the same `PORT` as its server. Other clients may not expand variables (Codex keeps one URL per user): use the `curl` recipe above there. An agent that works across checkouts in one session does the same, changing the port.
+
+`list_pages` and `page_summary` return `project_root`, the directory of the checkout that server runs, and so does the boot log line: compare it with the working directory before trusting a number.
 
 After upgrading `phoenix_dev_toolbar`, reconnect the MCP client (`/mcp` in Claude Code): a client keeps the tool list it read when it connected, so new tools and fields stay hidden until then. The server cannot push a tool list change (it answers POST only); `serverInfo.version` in its `initialize` reply names the release.
 
@@ -304,7 +341,7 @@ If the dev server listens on a LAN address (so phones can reach it), use that ad
 {"mcpServers": {"phoenix-dev-toolbar": {"type": "http", "url": "http://${PHX_IP:-127.0.0.1}:4000/__pdt/mcp"}}}
 ```
 
-The MCP URL must use an address the server listens on: bind `0.0.0.0` (`http: [ip: {0, 0, 0, 0}]`) or use the same `PHX_IP` in both. The first page request after boot logs the URL (`[phoenix_dev_toolbar] MCP at ...`), with a note when the endpoint listens on 127.0.0.1 only.
+The MCP URL must use an address the server listens on: bind `0.0.0.0` (`http: [ip: {0, 0, 0, 0}]`) or use the same `PHX_IP` in both. The first page request after boot logs the URL and the checkout (`[phoenix_dev_toolbar] MCP at ... for the checkout at ...`), with a note when the endpoint listens on 127.0.0.1 only.
 
 The variable must be set in the agent's environment too, not only the server's. Agents elsewhere (a container, a VM, another device) need their addresses allowed:
 
@@ -313,7 +350,7 @@ The variable must be set in the agent's environment too, not only the server's. 
 config :phoenix_dev_toolbar, mcp: [clients: ["192.168.1.0/24", "172.17.0.0/16"]]
 ```
 
-`clients: :any` accepts everyone who reaches the server, proxies included: anyone on the network can then read what the toolbar captured. Anything on this machine that relays to the dev server (an SSH forward, socat, a local proxy without `X-Forwarded-*` headers, a VM or container with user-mode NAT) counts as this machine, as it already does for loopback.
+`clients: :any` accepts everyone who reaches the server, proxies included: anyone on the network can then read what the toolbar captured, and the project's directory path. Anything on this machine that relays to the dev server (an SSH forward, socat, a local proxy without `X-Forwarded-*` headers, a VM or container with user-mode NAT) counts as this machine, as it already does for loopback.
 
 The package ships [usage rules](https://hexdocs.pm/usage_rules) and a skill that teaches coding agents this check-before-and-after routine. With `usage_rules` in your project, a skills-only config:
 
@@ -344,9 +381,12 @@ Known conflicts with Tidewave 0.9:
 
 ## Troubleshooting
 
-**The agent's MCP tools fail with `ECONNREFUSED`.** The client tried to connect before the dev server listened, or the server restarted: reconnect it from the agent (`/mcp` in Claude Code). If the server listens on a LAN address only, the URL must use that address (see "MCP server"). The boot log line `[phoenix_dev_toolbar] MCP at ...` shows the URL, and says when the server is bound to 127.0.0.1 only.
+**The agent's MCP tools fail with `ECONNREFUSED`.** The client gave up before the dev server listened, or the server restarted: reconnect it from the agent (`/mcp` in Claude Code). Check the port too: it must be this checkout's server (see "Several checkouts, one dev server each"). If the server listens on a LAN address only, the URL must use that address (see "MCP server"). The boot log line `[phoenix_dev_toolbar] MCP at ...` shows the URL, and says when the server is bound to 127.0.0.1 only.
+
+**The numbers do not match the code you are editing.** Another checkout's server may be answering: `project_root` in `list_pages` names the one you reached.
 
 **The toolbar does not appear.**
+- `inject: false` hides it on purpose (see "Hiding the bar, or turning it off").
 - It is on only under `MIX_ENV=dev` (see "When it is on").
 - `plug PhoenixDevToolbar.Plug` must be inside the endpoint's `if code_reloading?` block.
 - It injects only into top-level HTML documents answered with status 200 that have a `</body>`. Compressed responses (a `content-encoding` other than `identity`), JSON, fragments and iframe or fetch requests get nothing.

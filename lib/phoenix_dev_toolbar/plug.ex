@@ -30,6 +30,14 @@ defmodule PhoenixDevToolbar.Plug do
           # or, if your plug stores it elsewhere
           plug PhoenixDevToolbar.Plug, nonce_assign: :my_nonce
 
+  ## Capture without the bar
+
+  `config :phoenix_dev_toolbar, inject: false` (any other value injects) leaves
+  every response body as the app sent it, for screenshots and browser tests, while
+  pages are still tracked and the panel and MCP still answer. Without the script
+  in the page there is no client side `phx:` event log and no element inspector,
+  and the page's sid is not in its HTML: `list_pages` returns it.
+
   ## Standalone panel
 
   The panel also opens in a browser tab of its own, for example from a
@@ -58,10 +66,14 @@ defmodule PhoenixDevToolbar.Plug do
   | `#pdt-panel` | `data-pdt-root` (root sid), `data-pdt-sids` (comma separated) |
   | tab section | `data-pdt-tab` (plugin id); hidden tabs are in the DOM too |
   | every event row | `data-pdt-row`, `data-pdt-sid`, `data-pdt-seq`, `data-pdt-duration-us` |
-  | `query` row | `data-pdt-source`, `data-pdt-error`, `data-pdt-n-plus-one` |
+  | `query` row | `data-pdt-source`, `data-pdt-error`, `data-pdt-n-plus-one`, `data-pdt-transaction` (`begin`, `commit` or `rollback`), `data-pdt-noise` (why it is framework noise); the query count leaves out rows with either of these two. `data-pdt-txn` (its transaction), `data-pdt-lock` (the mode it asked for), `data-pdt-target` (a link brought you to it) |
+  | `transaction` card (Ecto tab, Transactions) | `data-pdt-txn` (the seq of its `begin`), `data-pdt-outcome` (`commit`, `rollback`, `open` or `lost`), `data-pdt-held-us`, `data-pdt-idle-us`, `data-pdt-locks` (how many) |
+  | `lock` lane of a card | `data-pdt-mode`, `data-pdt-table`, `data-pdt-requested-us` (from the end of `begin`), `data-pdt-held-us`, `data-pdt-result` (`acquired`, `none`, `failed`, `unknown`) |
+  | `lock-finding` row | `data-pdt-kind`, `data-pdt-certain` (`true` or `false`, always written) |
   | `n-plus-one` row | `data-pdt-count`, `data-pdt-callbacks` |
   | `callback` row | `data-pdt-callback`, `data-pdt-event`, `data-pdt-error` |
   | `render` row | `data-pdt-error` |
+  | `message` row (a traced `handle_info` or `handle_async`, ADR 19) | `data-pdt-callback`, `data-pdt-message` (the tag), `data-pdt-queries`, `data-pdt-error` (it crashed), `data-pdt-skipped` (messages not recorded before it) |
   | `client` row | `data-pdt-event` (the `phx:*` type) |
   | `request` row | `data-pdt-kind`, `data-pdt-method`, `data-pdt-status`, `data-pdt-error` |
   | `profile` row | `data-pdt-callback`, `data-pdt-count`, `data-pdt-total-us`, `data-pdt-max-us` |
@@ -78,8 +90,8 @@ defmodule PhoenixDevToolbar.Plug do
 
   `<path>/mcp` is an MCP server (Streamable HTTP, MCP 2025-03-26 to 2026-07-28)
   with read-only tools over `PhoenixDevToolbar.Report`: `list_pages`,
-  `page_summary`, `page_queries`, `page_callbacks`, `page_n_plus_one` and
-  `page_errors`. By default it answers only clients on this machine (a loopback
+  `page_summary`, `page_queries`, `page_callbacks`, `page_interaction` (the
+  queries one LiveView event caused), `page_n_plus_one` and `page_errors`. By default it answers only clients on this machine (a loopback
   peer or one of the machine's own addresses, no proxy headers), with an allowed
   `Host` and no foreign `Origin`. It is on with the toolbar:
 
@@ -466,7 +478,14 @@ defmodule PhoenixDevToolbar.Plug do
       conn
   end
 
-  defp maybe_inject(%Conn{state: :set, status: 200, resp_body: body} = conn, sid, opts)
+  defp maybe_inject(conn, sid, opts) do
+    case Config.inject?() do
+      true -> inject(conn, sid, opts)
+      false -> {conn, false}
+    end
+  end
+
+  defp inject(%Conn{state: :set, status: 200, resp_body: body} = conn, sid, opts)
        when body != nil do
     with true <- html?(conn),
          true <- identity_encoding?(conn),
@@ -491,7 +510,7 @@ defmodule PhoenixDevToolbar.Plug do
     end
   end
 
-  defp maybe_inject(conn, _sid, _opts), do: {conn, false}
+  defp inject(conn, _sid, _opts), do: {conn, false}
 
   # Compressed bodies are left alone (they would not contain </body> anyway).
   defp identity_encoding?(conn) do

@@ -1,6 +1,6 @@
 ---
 name: phoenix-dev-toolbar-report
-description: "Use when verifying how a Phoenix page behaves at runtime with phoenix_dev_toolbar: counting queries, finding or confirming the fix of an N+1, timing LiveView callbacks, or checking a page for errors after a code change. Reads PhoenixDevToolbar.Report inside the running dev server, or through the toolbar MCP tools."
+description: "Use when verifying how a Phoenix page behaves at runtime with phoenix_dev_toolbar: counting queries, finding or confirming the fix of an N+1, counting what one click costs before setting a query budget, timing LiveView callbacks, investigating a deadlock, a lock wait or a transaction held open too long, or checking a page for errors after a code change. Reads PhoenixDevToolbar.Report inside the running dev server, or through the toolbar MCP tools."
 ---
 
 # Verify a page with PhoenixDevToolbar.Report
@@ -13,6 +13,10 @@ assumptions. Full API: the `PhoenixDevToolbar.Report` docs.
 - You changed how a page loads data, a context function it calls, or a LiveView
   callback, and want to confirm the effect.
 - The user says a page is slow or runs too many queries.
+- A deadlock, a lock timeout, a request that hangs behind another, or a change to
+  code that takes locks.
+- You are about to add query logging, a telemetry handler or a throwaway test to
+  count queries: the running dev server already has the numbers.
 - Before claiming "the N+1 is fixed", "fewer queries" or "no errors".
 
 ## 1. Reach the running app
@@ -45,6 +49,9 @@ The data lives in the dev server's VM (`mix phx.server` or `mix dev`, in dev).
     http://localhost:4000/__pdt/mcp | jq -r '.result.content[0].text // .error.message'
   ```
 
+  Several checkouts run at once? Use the port of your checkout's server, and
+  check that `project_root` in the `list_pages` or `page_summary` result is your
+  working directory: otherwise you are measuring other code.
 - With Tidewave: run the code below through `project_eval`.
 - With only a browser tool: skip the Elixir below and read the standalone
   panel, `http://localhost:4000/__pdt/panel?path=/posts`, through its
@@ -67,6 +74,8 @@ reconnect it (`/mcp` in Claude Code).
   load the page in their browser.
 - A LiveView event (click, form submit) needs a real browser: a browser
   automation tool, or ask the user to do it.
+- Screenshots without the bar: `config :phoenix_dev_toolbar, inject: false` keeps
+  capturing. `enabled: false` does not: do not use it for that.
 
 ## 3. Read the baseline
 
@@ -87,10 +96,16 @@ Check, in this order:
   `:handle_info` for queries of the LiveView process, such as PubSub reloads,
   `:async` for task queries, such as `assign_async` or `start_async`; their
   `duration_us` is nil, so sum or sort with a default).
+  When the LiveView plugin runs with `trace_messages: true` (OTP 27+), each
+  `handle_info` and `handle_async` is an entry of its own, `inferred: false`,
+  with its duration, queries and `message` tag. If handle_info time matters and
+  the entries are inferred, suggest that option to the user.
   `queries` counts leave out framework noise (`Phoenix.Ecto.CheckRepoStatus`,
-  counted in `queries.noise`; `callbacks.heaviest` is the callback with the most
+  counted in `queries.noise`) and transaction control (`begin`, `commit`,
+  `rollback`, counted in `queries.transactions`, with their own `failed`).
+  `callbacks.heaviest` is the callback with the most
   queries plus its top callers, and `Report.query_groups(page, :caller, event: "save")`
-  counts queries per caller). These items are compact (no SQL,
+  counts queries per caller. These items are compact (no SQL,
   params or assigns): use `queries/2` and `callbacks/2`, or `summary(page,
   verbose: true)` (`page_summary` with `verbose: true`), for the detail.
 
@@ -103,6 +118,51 @@ you measured, then use `Report.compare(sid, after_sid)`, or `Report.sessions(sin
 with `since`; a `list_pages` row also shows its connected mounts in `live_views`, and the request sid covers them in every page tool). Over MCP the loop is: `page_summary`, note the sid, edit,
 reload, `compare_pages(before: sid)`; in Elixir, `Report.compare(before_sid,
 after_sid)` returns the same deltas.
+
+### One click, or a query budget
+
+The `event` filter counts the callback alone. For everything the click caused:
+
+1. Load the page in a browser, trigger the event once, wait a second. Keep
+   the page open: the read asks its LiveView whether work is still in flight.
+2. `page_interaction` with `event: "save"` (`Report.interaction(page, event: "save")`).
+3. `usable: false`: do what `reason` says, then read again. "Not settled yet"
+   means you read within `quiet_ms` (500) of the last activity.
+4. Report `total` with its buckets: `callback` and `tasks` are certain,
+   `follow_up` (renders, other callbacks) likely, `inferred` (`handle_info`,
+   `handle_async`) a guess that can hold another tab's broadcast or a poll.
+   `groups` says which caller runs what. With `trace_messages: true` a group
+   names its `message`, and the `handle_async` of the click's tasks is in `tasks`.
+
+For a test budget, run the test and compare: its count can differ because of
+seed data, caches, inline jobs, the dead render, or async work it does not wait
+for. `transactions` are counted apart: a test counting raw telemetry events sees
+`begin` and `commit` too. The toolbar is not installed in the test env: count
+there with a plain `:telemetry` handler.
+
+### Locks, waits and deadlocks
+
+1. Reproduce it in the running app, both sides when you can (two tabs, two users).
+2. `lock_conflicts` (`Report.lock_conflicts()`): every captured page, worst first. Each
+   finding has a sentence (`text`), `certain`, and its `sides`: page, callback,
+   transaction and locks in order.
+3. `page_transactions` (`Report.transactions(page, sort: :longest)`) for one page.
+   Compare the locks by `order`, `mode`, `tables` and `row` (`id = 1`).
+
+| Finding | What to do |
+|---|---|
+| `deadlock`, `opposite_order` | take the locks in one order everywhere (sort the ids first), and retry on a deadlock |
+| `waited` | look at why the other transaction held the lock so long, often a `held_idle` |
+| `held_idle` | move slow work (HTTP, mail, computing) out of the transaction |
+| `lock_outside_transaction` | the lock is released at once: open a transaction around it and the work it protects |
+| `lock_timeout` | expected with `NOWAIT`: check that the code handles it |
+| `session_advisory` | prefer `pg_advisory_xact_lock`, released with the transaction |
+
+`certain: false` is inferred from timing or order: say "likely". `UPDATE`, `DELETE` and
+upserts lock rows too (`mode: write`, `explicit: false`). Not seen: background jobs and
+other nodes, foreign key and unique index locks, triggers. So "no finding" is not "no
+contention", and a missing blocker is probably one of those. Locks are read for Postgres
+repos only. To check a fix, note a `sid` first, then pass it as `since`.
 
 ## 4. Change the code, trigger again, compare
 
@@ -131,7 +191,8 @@ after_sid)` in Elixir (deltas, N+1 and errors fixed or new; mind its
 - `Report.queries(page)`: every query with SQL, params, rows and timings, the
   `callback` and `event` it ran in (`:request` outside any LiveView callback),
   `caller`, and `noise` (`"check_repo_status"` or `"framework"` for queries
-  the framework runs on every dev request; nil for the app's own).
+  the framework runs on every dev request; nil for the app's own) and
+  `transaction` (`:begin`, `:commit`, `:rollback`, nil for a query).
 - `Report.telemetry(page)`: the host's `:telemetry` spans and events when the
   opt-in Telemetry plugin is configured (`name:` substring and `kind:`
   filters), `[]` otherwise; `summary.telemetry.by_name` has the busiest names.

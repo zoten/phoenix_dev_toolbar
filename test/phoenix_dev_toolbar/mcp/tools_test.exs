@@ -30,11 +30,11 @@ defmodule PhoenixDevToolbar.Mcp.ToolsTest do
     message
   end
 
-  test "list/0 describes eleven read-only tools with strict schemas" do
+  test "list/0 describes fourteen read-only tools with strict schemas" do
     tools = Tools.list()
 
     assert Enum.map(tools, & &1["name"]) ==
-             ~w(list_pages page_summary page_queries page_callbacks page_n_plus_one page_telemetry page_errors recent_errors compare_pages page_report page_assigns_shape)
+             ~w(list_pages page_summary page_queries page_callbacks page_interaction page_transactions lock_conflicts page_n_plus_one page_telemetry page_errors recent_errors compare_pages page_report page_assigns_shape)
 
     for tool <- tools do
       assert tool["annotations"] == %{"readOnlyHint" => true}
@@ -135,7 +135,7 @@ defmodule PhoenixDevToolbar.Mcp.ToolsTest do
     end
 
     test "empty store gives an empty list" do
-      assert call!("list_pages") == %{"pages" => []}
+      assert call!("list_pages") == %{"pages" => [], "project_root" => nil}
     end
 
     test "rejects invalid arguments" do
@@ -232,6 +232,49 @@ defmodule PhoenixDevToolbar.Mcp.ToolsTest do
       assert url == "http://localhost:4000/__pdt/panel?sid=" <> req.sid
       assert %{"sid" => sid, "total" => 2} = call!("page_queries", %{"sid" => mount.sid})
       assert sid == req.sid
+    end
+  end
+
+  describe "project_root" do
+    @root "/srv/checkouts/blue"
+
+    defp rooted(name, args, root) do
+      assert {:ok, result} = Tools.call(name, args, [{:project_root, root} | @opts])
+      result
+    end
+
+    test "list_pages and page_summary name the checkout" do
+      s = session(:request, path: "/users")
+
+      assert %{"project_root" => @root} = rooted("list_pages", %{}, @root)
+      assert %{"project_root" => @root} = rooted("page_summary", %{"sid" => s.sid}, @root)
+    end
+
+    test "is null without a Mix project" do
+      s = session(:request, path: "/users")
+
+      for {name, args} <- [{"list_pages", %{}}, {"page_summary", %{"sid" => s.sid}}] do
+        assert %{"project_root" => nil} = rooted(name, args, nil)
+        assert %{"project_root" => nil} = call!(name, args)
+      end
+    end
+
+    test "survives a result cut by the size cap" do
+      for n <- 1..20, do: session(:request, path: "/users/#{n}", started_at: @t0 + n)
+      s = session(:request, path: "/queries")
+      for n <- 1..5, do: query(s, sql: "SELECT #{n} FROM users", us: 10)
+
+      assert %{"truncated" => true, "project_root" => @root} =
+               rooted("list_pages", %{"max_bytes" => 2_000, "limit" => 50}, @root)
+
+      assert %{"truncated" => true, "project_root" => @root} =
+               rooted("page_summary", %{"sid" => s.sid, "max_bytes" => 1_200}, @root)
+    end
+
+    test "both descriptions tell to compare it with the working directory" do
+      for tool <- Tools.list(), tool["name"] in ["list_pages", "page_summary"] do
+        assert tool["description"] =~ "compare project_root with your working directory"
+      end
     end
   end
 
@@ -508,7 +551,7 @@ defmodule PhoenixDevToolbar.Mcp.ToolsTest do
       %{"queries" => [row | _]} = call!("page_queries", %{"sid" => sid})
 
       assert row |> Map.keys() |> Enum.sort() ==
-               ~w(callback caller duration_us error event n_plus_one? noise origin rows seq sid source span sql sql_truncated)
+               ~w(callback caller duration_us error event lock message n_plus_one? noise origin rows seq sid source span sql sql_truncated transaction txn)
 
       assert row["sql_truncated"] == false
 

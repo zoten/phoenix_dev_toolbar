@@ -69,7 +69,8 @@ parent's sid, kept in the pdict as `:pdt_span`) at each LiveView callback bounda
 The collector attaches these events even when no plugin asks for them. A span is one
 callback, or the gap between two callbacks (where `handle_info/2` and `handle_async/3`
 run, which have no telemetry: consecutive ones share the gap's span when nothing renders
-between them, as LiveView emits `render` only when assigns changed). Nested spans split their parent: a render's components run in their own
+between them, as LiveView emits `render` only when assigns changed; the opt-in message
+trace of [ADR 19](./19-message-tracing.md) times each). Nested spans split their parent: a render's components run in their own
 spans, and the render's `:stop` lands in a later span than the queries before them.
 LiveView 1.2 also emits `render` for a component rendered on its own, 1.1 does not, so
 boundaries differ slightly between versions. Each edge costs a `Process.put` and an
@@ -107,6 +108,19 @@ like `Event.plugin`. A request without LiveView callbacks is one span.
 - **Pushed events**: `push_event/3` names wait in `socket.private.live_temp[:push_events]`
   (`[name, payload]` or `[name, payload, true]`, newest first, same in 1.1 and 1.2) until
   the render, so callback `:stop` sockets carry them.
+- **Async tasks**: the tasks of `start_async`, `assign_async` and `stream_async` in flight
+  wait in `socket.private.live_async` (`key => {ref, pid, kind}`, same in 1.1 and 1.2), a
+  component's in its own socket. `LiveViewCompat.async_pids/1` returns at most 20 pids, `[]`
+  for any other shape (one warning per node), and `async_overflow?/1` whether there are
+  more. At the `:start` of a `handle_event` (of a LiveView or a LiveComponent) both are
+  kept in the process dictionary; its `:stop` callback event stores `async_running` (the
+  pids then), `async_pids` (the ones listed only now), `async_refs` (their refs, in the
+  same order: the ones their `handle_async` is called with, [ADR 19](./19-message-tracing.md))
+  and `async_more` (more than 20 at either end). With more than 20 at `:start`, or without a snapshot (attached mid
+  callback), `async_pids` is empty, since a new task cannot be told apart. The `:start`
+  records nothing and `:exception` drops the snapshot. The `:stop` of `mount`,
+  `handle_params` and a component's `update` stores `async_inflight`, the pids then (for
+  `update` those of the parent socket), so a later event does not take them for its own.
 - Ecto: `telemetry_prefix ++ [:query]` for each repo in `config :phoenix_dev_toolbar, repos: [...]`.
   Measurements: `query_time`, `decode_time`, `queue_time`, `idle_time`, `total_time` (native
   units, any may be missing). Metadata: `repo, query, params, cast_params, source, result,
@@ -130,7 +144,11 @@ public plugin behaviour, ADR 05):
   `repo.config/0` (a module that is not a repo is skipped with a warning). Records repo,
   SQL, params (`cast_params` when present; `Truncate.preview/3`, 2 KB, redacted), source, result (`{:ok, rows}` or
   `{:error, message}`), the four timings in microseconds, the origin stacktrace without
-  Ecto, DBConnection and repo frames, and `caller?` for queries from `$callers` children.
+  Ecto, DBConnection and repo frames, `caller?` for queries from `$callers` children and
+  `pids`, the emitting process followed by its `$callers` (at most 5 in all), which tells
+  the queries of one task apart, and `live_async?`, whether that process is a
+  `start_async` or `assign_async` task (its `$initial_call`), which keeps its queries
+  out of traced messages (ADR 13).
 - `LiveView`: `mount`, `handle_params`, `handle_event` and `live_component` `handle_event`
   and `update`, `:stop` and `:exception`, as `:callback` events: view, component, cid and
   id, `connected?`, `nested?`, event name (128 bytes), params (`handle_event` and
@@ -165,16 +183,20 @@ attaches host and library events under these same rules and attribution.
   ETS lookup per `$callers` pid (none without callers); only the LiveView mount `:start` event
   always reaches `Tracker`, which must stay cheap for them too.
 - We rely on public telemetry contracts, so LiveView upgrades rarely break us.
-- Reading `__changed__` keys, `live_temp[:push_events]` names, `socket.parent_pid` and the
+- Reading `__changed__` keys, `live_temp[:push_events]` names, `live_async` pids,
+  `socket.parent_pid` and the
   `:"$process_label"` of LiveView processes relies on LiveView internals: all are isolated
   in `PhoenixDevToolbar.LiveViewCompat` and covered by the CI matrix. A `live_temp` shape
   that changes makes `push_event_names/1` return `:unavailable` (logged once per node, shown
   as such in the panel), never raise.
+- `Phoenix.LiveView.Channel.async_pids/1`, private to LiveView, is called at read time
+  only, never by a handler ([ADR 13](./13-report-read-api.md)).
 
 ## Open limits
 
-- `handle_info/2` has no telemetry event: messages are seen only through the System
-  tab's opt-in trace of one process on OTP 27+ ([ADR 11](./11-system-tab.md)).
+- `handle_info/2` and `handle_async/3` have no telemetry event: without the opt-in
+  message trace on OTP 27+ ([ADR 19](./19-message-tracing.md)), messages are seen only
+  through the System tab's trace of one process ([ADR 11](./11-system-tab.md)).
 - Processes spawned without `$callers` (raw `spawn`, GenServers) are not attributed.
 - Components rendered within their LiveView's render are not timed apart, and on
   LiveView 1.1 component renders are never timed (no span).

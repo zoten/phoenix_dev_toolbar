@@ -9,6 +9,7 @@ defmodule PhoenixDevToolbar.Report.Markdown do
   @inline_sql 80
   @cell_max 300
   @errors_max 20
+  @locks_max 6
 
   @doc "The Markdown for a `Report.summary/2` built with `verbose: true`."
   @spec render(PhoenixDevToolbar.Report.summary()) :: String.t()
@@ -17,6 +18,7 @@ defmodule PhoenixDevToolbar.Report.Markdown do
       heading(summary),
       request(summary.request),
       totals(summary),
+      transaction_section(summary.transactions),
       n_plus_one(summary.n_plus_one),
       slowest_queries(summary.queries.slowest),
       slowest_callbacks(summary.callbacks.slowest),
@@ -56,7 +58,7 @@ defmodule PhoenixDevToolbar.Report.Markdown do
     """
     ## Queries
 
-    #{count(queries.count, "query", "queries")}#{failed}, #{ms(queries.total_us) || "0 ms"}.#{noise(queries)}
+    #{count(queries.count, "query", "queries")}#{failed}, #{ms(queries.total_us) || "0 ms"}.#{noise(queries)}#{transactions(queries)}
 
     ## Callbacks and renders
 
@@ -72,8 +74,76 @@ defmodule PhoenixDevToolbar.Report.Markdown do
 
   defp noise(_queries), do: ""
 
+  defp transactions(%{transactions: %{count: n, failed: failed}}) when n > 0,
+    do:
+      " Plus #{count(n, "transaction statement", "transaction statements")} (begin, commit, rollback) not counted#{transactions_failed(failed)}."
+
+  defp transactions(_queries), do: ""
+
+  defp transactions_failed(0), do: ""
+  defp transactions_failed(n), do: ", #{n} failed"
+
   defp count(1, singular, _plural), do: "1 #{singular}"
   defp count(n, _singular, plural), do: "#{n} #{plural}"
+
+  # Only when there is a lock or a finding to tell.
+  defp transaction_section(%{with_locks: 0, findings: []}), do: nil
+
+  defp transaction_section(transactions) do
+    table =
+      table(
+        "## Transactions\n\n#{count(transactions.count, "transaction", "transactions")}, " <>
+          "#{transactions.with_locks} with locks. Held longest:",
+        ["Transaction", "Held", "Idle", "Outcome", "Locks in order", "Origin"],
+        for t <- transactions.longest do
+          [
+            "##{t.seq}",
+            ms(t.held_us),
+            ms(t.idle_us),
+            plain(t.outcome),
+            locks_in_order(t),
+            code(t.origin)
+          ]
+        end
+      )
+
+    Enum.join([table | finding_lines(transactions)], "\n\n")
+  end
+
+  # A brief lists the first locks and counts them all; a verbose one has them all.
+  defp locks_in_order(%{locks: []}), do: nil
+
+  defp locks_in_order(%{locks: locks} = transaction) do
+    shown = Enum.take(locks, @locks_max)
+
+    list =
+      shown
+      |> Enum.with_index(1)
+      |> Enum.map_join(", ", fn {lock, order} -> "#{order}. #{lock_words(lock)}" end)
+
+    case Map.get(transaction, :locks_total, length(locks)) - length(shown) do
+      0 -> list
+      more -> list <> " and #{more} more"
+    end
+  end
+
+  defp lock_words(lock) do
+    tables = if lock.tables == [], do: "", else: " " <> Enum.join(lock.tables, ", ")
+    row = if lock.row, do: " " <> lock.row
+    result = if lock.result != :acquired, do: " (#{lock.result})"
+    code("#{lock.mode}#{tables}#{row}") <> "#{result}"
+  end
+
+  defp finding_lines(%{findings: []}), do: []
+
+  defp finding_lines(%{findings: findings, findings_total: total}) do
+    lines = Enum.map_join(findings, "\n", &"- #{&1.kind}: #{plain(&1.text)}")
+
+    case total - length(findings) do
+      0 -> [lines]
+      more -> [lines <> "\n\nand #{more} more (page_transactions)"]
+    end
+  end
 
   defp n_plus_one([]), do: nil
 
@@ -158,12 +228,13 @@ defmodule PhoenixDevToolbar.Report.Markdown do
   defp callback_name(c) do
     owner = c.component || c.view
     event = if c.event, do: " #{c.event}"
+    message = if c[:message], do: " #{c.message}"
     inferred = if c[:inferred], do: " (inferred)"
-    "#{if owner, do: inspect(owner) <> " "}#{c.callback}#{event}#{inferred}"
+    "#{if owner, do: inspect(owner) <> " "}#{c.callback}#{event}#{message}#{inferred}"
   end
 
-  defp query_callback(%{callback: callback, event: nil}), do: to_string(callback)
-  defp query_callback(%{callback: callback, event: event}), do: "#{callback} #{event}"
+  defp query_callback(%{callback: callback, event: event, message: message}),
+    do: [callback, event, message] |> Enum.reject(&is_nil/1) |> Enum.join(" ")
 
   defp unattributed(%{count: 0}), do: nil
 

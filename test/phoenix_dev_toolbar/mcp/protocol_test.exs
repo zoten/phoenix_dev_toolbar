@@ -23,6 +23,41 @@ defmodule PhoenixDevToolbar.Mcp.ProtocolTest do
     result
   end
 
+  describe "the checkout in instructions" do
+    @rooted [{:project_root, "/srv/checkouts/blue"} | @opts]
+    @sentence " This server runs the checkout at /srv/checkouts/blue."
+
+    defp instructions(method, params, headers, opts) do
+      result!(Protocol.handle(rpc(method, params), headers, opts))["instructions"]
+    end
+
+    test "initialize and server/discover end with the checkout's directory" do
+      headers = modern_headers("server/discover")
+
+      for {method, params, headers} <- [
+            {"initialize", %{}, %{}},
+            {"server/discover", modern(%{}), headers}
+          ] do
+        plain = instructions(method, params, headers, @opts)
+
+        assert instructions(method, params, headers, @rooted) == plain <> @sentence
+      end
+    end
+
+    test "nothing is added when the directory is nil or unknown" do
+      plain = instructions("initialize", %{}, %{}, @opts)
+
+      assert instructions("initialize", %{}, %{}, [{:project_root, nil} | @opts]) == plain
+      refute plain =~ "checkout"
+    end
+
+    test "the endpoint gives the running project's directory" do
+      conn = mcp_conn(rpc("initialize"))
+
+      assert conn.resp_body =~ "This server runs the checkout at #{File.cwd!()}."
+    end
+  end
+
   describe "legacy era" do
     test "initialize answers the client's version when supported" do
       for version <- ["2025-03-26", "2025-06-18", "2025-11-25"] do
@@ -77,7 +112,7 @@ defmodule PhoenixDevToolbar.Mcp.ProtocolTest do
         )
 
       assert result["tools"] |> Enum.map(& &1["name"]) |> Enum.sort() ==
-               ~w(compare_pages list_pages page_assigns_shape page_callbacks page_errors page_n_plus_one page_queries page_report page_summary page_telemetry recent_errors)
+               ~w(compare_pages list_pages lock_conflicts page_assigns_shape page_callbacks page_errors page_interaction page_n_plus_one page_queries page_report page_summary page_telemetry page_transactions recent_errors)
 
       refute Map.has_key?(result, "resultType")
     end

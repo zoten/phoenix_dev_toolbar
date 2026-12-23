@@ -42,7 +42,9 @@ serialize every query of the app behind one mailbox.
   at most `max_session_events` rows) and loops until it is back within the cap, since
   inserts may race with the trim. Deleted events are added to `trimmed`, per plugin
   and per session, and the panel shows "N older trimmed" next to "+N dropped", so
-  lists that start later than the page are never silent.
+  lists that start later than the page are never silent. Message events
+  (`:live_view_message`, [ADR 19](./19-message-tracing.md)) are counted per plugin
+  only: a session's `trimmed` speaks of queries, callbacks and the like.
 - Session cap: on every new session the Store evicts sessions beyond `max_sessions`,
   those without a live LiveView owner first, then the oldest by `started_at`, so the
   open tab survives a burst of page loads.

@@ -51,6 +51,7 @@ Store, built for IEx and agents:
   `origin`; LiveView crashes carry their stacktrace in call order, cut after the last host frame plus one, and `origin` is their first host frame, ADR 07; an error carries `stack_args`, the call arguments of its frames, only when the developer set `stack_args: [agents: true]`, ADR 03): `verbose: true` returns the full items, `queries/2`, `callbacks/2`
   and `errors/2` the detail.
 - `telemetry/2` lists the events of the opt-in Telemetry plugin (ADR 18), oldest first: `name` (dotted), `kind` (`:span`, `:exception`, `:point`), `duration_us`, `measurements`, `metadata`, `error`, `stacktrace`, with `children:`, `name:` (substring) and `kind:` filters; `[]` without the plugin. `summary/2` has `telemetry` (`count`, `errors`, `by_name`: the top 5 names by time) and a span that raised is an error with `source: :telemetry`; `markdown/2` adds a Telemetry table when there are events.
+- `transactions/2` groups a page's transactions with their locks in order (`sort:`, `locks_only:`, `limit:`, `verbose:` for statements), `lock_findings/2` lists what is wrong with them and `lock_conflicts/1` (`since:`, `limit:`) does so across every page (ADR 20). Locks carry `released_by` and `held_certain`, transactions `open_for_us` and `locks_note`. `queries/2` rows carry `txn` and `lock` (a lock's `row` names its rows by id); `summary/2` has `transactions` (`count`, `with_locks`, the 5 held longest, 5 findings and `findings_total`) beside the statement counts of `queries.transactions`, and `markdown/2` a Transactions section when there is a lock or a finding.
 - `recent_errors/1` lists the newest failures of every session the Store holds (a bounded read of its capped sessions), newest first, as error briefs plus `at`, the session `path`, `page_sid` (the root: a connected mount reads as its request) and `since:` (sid: errors after that page started, the page's own sessions, request and connected mount, never listed, so a fixed page shows none of its old crashes and its tab emitting later does not hide other pages; `DateTime`: errors after it) and `limit:` (20, `nil` for all). It sees crashes in `handle_info` or another tab that no page lookup points at.
 - `markdown/2` renders a page as Markdown for an agent or a bug report (nil when gone), from `summary/2` with `verbose: true` (the slowest queries need their SQL; nothing beyond the summary caps): heading with path and view, request line, totals, N+1, slowest queries and callbacks, the heaviest callback with its callers, unattributed origins and the first 20 errors (source, message and origin, not frames; the rest counted). Empty sections are left out. Captured text (SQL, messages, origins) is one inline code span per table cell, capped at 300 characters, with `|` escaped; other text is escaped so it never reads as Markdown or HTML. SQL that is long or multi-line goes in a fenced block under its table (a fence longer than any backtick run inside). With the `panel_url:` option it ends with a footer naming the page's sid and the link. The panel's "Copy as Markdown" (ADR 04) and MCP `page_report` (ADR 15) return it with the footer.
 - `compare/3` puts two targets side by side, built from two compact `summary/2`
@@ -67,7 +68,7 @@ Store, built for IEx and agents:
 - A query's `origin` (queries, briefs, `unattributed.origins`) is the first stacktrace
   frame, else the task function (`initial_call`), else `task in View.callback "event"`
   or `task in View` for a query run inside `Task.async` or `start_async` (ADR 08).
-  `queries/2`, `callbacks/2`, `n_plus_one/2` and `errors/2` return the full lists. `queries/2` takes filters, applied after the read so `n_plus_one?` still sees every query: `callback:` (atom or string, compared as a string, never turned into an atom), `event:`, `span:` and `seq_from:` / `seq_to:` (inclusive); `callbacks/2` takes `callback:` and `event:`. `query_groups(target, by, opts)` groups the queries by `:caller`, `:origin`, `:callback` or `:sql` (options as `queries/2` plus `noise:`, default false: framework queries are left out): each group has `key` (nil stays nil), `count`, `total_us`, `n_plus_one` (its flagged queries) and `sql` (the first query's, cut to 160 bytes; nil for `:sql`, whose key is the cut SQL), most queries first, then most time. The `:callback` key is the owning LiveComponent or LiveView, the callback name and the quoted event (`DemoWeb.PageLive handle_event "withdraw"`), so two clicks, two views and two components stay apart; the request's own render (the dead render) adds ` (dead render)`, so it never merges with the connected mount; a query no LiveView owns keeps `request`. Query rows carry `owner` and `dead_render?` for it.
+  `queries/2`, `callbacks/2`, `n_plus_one/2` and `errors/2` return the full lists. `queries/2` takes filters, applied after the read so `n_plus_one?` still sees every query: `callback:` (atom or string, compared as a string, never turned into an atom), `event:`, `span:` and `seq_from:` / `seq_to:` (inclusive); `callbacks/2` takes `callback:` and `event:`. `query_groups(target, by, opts)` groups the queries by `:caller`, `:origin`, `:callback` or `:sql` (options as `queries/2` plus `noise:`, default false: framework queries are left out; transaction statements always are): each group has `key` (nil stays nil), `count`, `total_us`, `n_plus_one` (its flagged queries) and `sql` (the first query's, cut to 160 bytes; nil for `:sql`, whose key is the cut SQL), most queries first, then most time. The `:callback` key is the owning LiveComponent or LiveView, the callback name and the quoted event (`DemoWeb.PageLive handle_event "withdraw"`), so two clicks, two views and two components stay apart; the request's own render (the dead render) adds ` (dead render)`, so it never merges with the connected mount; a query no LiveView owns keeps `request`. Query rows carry `owner` and `dead_render?` for it.
 - Each query also carries `caller` (the web-layer frame above the origin, ADR 08),
   `noise` (framework queries, ADR 08) and where it ran: `callback` and `event` of the
   `:callback` (else `:render`) event owning its `{sid, span}`; for a LiveView
@@ -75,11 +76,42 @@ Store, built for IEx and agents:
   for a request, `:request` (the plug pipeline, a controller). Briefs keep
   `callback` and `caller`. `summary.queries` counts, times and lists the queries
   without noise and adds `noise: %{count, total_us}`, so `compare/3` deltas ignore
-  it too; `markdown/2` adds one "framework queries not counted" sentence, and
+  it too. Each row also carries `transaction` (`:begin`, `:commit`, `:rollback` or nil,
+  ADR 08): `queries/2` keeps those rows, while `summary.queries` (counted apart in
+  `transactions: %{count, failed, total_us}`), `callbacks`' `queries` and `query_us`,
+  `heaviest`, `unattributed`, the inferred callbacks and `query_groups` leave them out;
+  a failed one is in `errors` and in `transactions.failed`, not in `queries.failed`. `markdown/2` adds one "framework queries not
+  counted" sentence, one for transaction statements, and
   `Callback` and `Caller` columns to the slowest queries (the caller only where it
   differs from the origin).
-- LiveView emits no telemetry for `handle_info`, so a query of a `:live_view`
-  session whose `{sid, span}` no `:callback` or `:render` event owns is
+- **Traced messages** ([ADR 19](./19-message-tracing.md)). LiveView emits no
+  telemetry for `handle_info` and `handle_async`; with `trace_messages:` each
+  message is an event, and `Report.Messages` (pure, shared by every reader) gives a
+  query at most one of them when all of this holds: no `:callback` or `:render`
+  event owns its `{sid, span}`; the message's process ran it (`hd(pids)`), or is the
+  direct caller of the process that did; and `[at - duration, at]` of the query lies
+  in that of the message, within 2 µs (both ends use the same monotonic clock; on
+  real messages a query started at least 9 µs after its message and ended at least
+  3 µs before it returned, so this only covers truncation, and the messages of a burst
+  are about as far apart). A child process is
+  refused when it is a `start_async`/`assign_async` task (`live_async?`, ADR 02),
+  which can run all through an unrelated message, or when it queried before the
+  message started. A longer caller chain may go through such a task and is refused
+  too. A refused query stays as without tracing. The join sorts each process's
+  messages and searches them (500 messages by 500 queries is no nested scan).
+- Each message is a callback entry (`callback: :handle_info | :handle_async`,
+  `inferred: false`, `duration_us`, `queries`, `query_us`, `message`, `component`,
+  `view` of the LiveView that handled it, nested ones included, `error: "crashed"`, `span: nil`); every other entry has
+  `message: nil`. With messages the entries are ordered by `at`, since the tracer
+  stores a message after later events may have been. `queries/2` rows name their
+  message in `callback` and `message`; `query_groups(:callback)` keys on it;
+  `summary.callbacks` counts messages (`messages` says how many, `messages_trimmed` how many were lost to their cap, which
+  `trimmed` leaves out), and `slowest`,
+  `heaviest` and `unattributed` follow. `compare` warns when only one side has
+  messages, or when one trimmed some. A crash in a message is not listed by `errors/2`.
+- A query of a `:live_view`
+  session whose `{sid, span}` no `:callback` or `:render` event owns, and that no
+  message holds, is
   unattributed (`handle_info`, a PubSub reload, or a task). `summary/2` reports
   `unattributed: %{count, total_us, origins}` (top 5 origins by time; compact
   and verbose alike), and `callbacks/2` adds inferred entries (`inferred: true`, `duration_us: nil`, never 0, so a sum or sort must default it; `origin` of
@@ -89,7 +121,89 @@ Store, built for IEx and agents:
   where two consecutive queries are more than 100 ms apart. Limit: several
   `handle_info` within 100 ms in one span merge into one entry, and a
   `handle_info` that runs no query is invisible. `summary.callbacks` counts and
-  times real callbacks only. Request sessions are never unattributed.
+  times real callbacks and traced messages, no inferred entry. Request sessions are
+  never unattributed.
+- `interaction(target, opts)` counts the queries one `handle_event` caused (a LiveView's
+  or a LiveComponent's): the newest one, or the newest named `event:`; nil without it.
+  An event occupies `[at - duration, at]`. The window opens at the callback's start and
+  closes at the first of: the page's next `handle_event`; a gap longer than `quiet_ms:`
+  (500; from the latest end so far to the next start, over LiveView callbacks, renders
+  and queries of the target's sessions) with no later query of the event's own tasks; 30 s
+  of activity without such a pause, counted from the callback's end. The event's own
+  tasks' queries (their `pids` hold one of its `async_pids`, ADR 02) always count, also
+  past the window.
+  These never count, and one in the window or in the callback's span makes the result
+  unusable:
+
+  - a task already running at the event's start (`async_running`);
+  - a task a callback listed before the event (`async_pids`, `async_inflight`,
+    `async_running`), or that another event started;
+  - a detached process: a `$callers` child whose own pid already queried the page before
+    the event (a Task.async awaited in the callback and Ecto's parallel preloads are new
+    processes, so they stay).
+
+  Each counted query is in one bucket, in this order:
+
+  | Bucket | Rule | Certainty |
+  |---|---|---|
+  | `tasks` | run by a task the event started (also while the callback runs, whose span it then carries) | certain |
+  | `callback` | same `{sid, span}` as the `handle_event` | certain, except for a detached process of an earlier event that had not queried yet |
+  | `follow_up` | owned by another callback or render | likely |
+  | `inferred` | anything else in the window: `handle_info`, and `handle_async` without tracing | guess |
+
+  With traced messages, messages are activity (one without a query keeps the window
+  open), each group also has its `message`, and the queries of a `handle_async`
+  whose `async_ref` is in the event's `async_refs` are in `tasks` and count like
+  those tasks' own. A `handle_async` with a ref of another event's task never
+  counts, and the already running rule applies. One with a ref no event lists is
+  `inferred`: its task was started by a later callback or message, or was running
+  at the event's start and is then in `async_running`. A `crashed?` message after
+  the event's start counts as the LiveView having exited. With tracing the
+  reference click (a callback with two queries, a task with one, a `handle_info`
+  and a `handle_async` with one each) is 2 `callback`, 2 `tasks`, 1 `inferred`;
+  without, 2, 1 and 2.
+
+  Transaction statements and framework noise are in no bucket, counted in `transactions`
+  and `noise`. The result has `total`, the buckets (`count`, `total_us`; `tasks` also
+  `started`), `groups` by bucket, caller and SQL (at most 50, `groups_total` in all;
+  invalid UTF-8 replaced), `window_us`, `settled`, `overlapped` (the next event closed
+  the window, or a task that was already running queried during the event), `usable` and
+  `reason`. An unusable result still has all its numbers.
+- **Idle check**: what the events cannot tell is asked when reading, between two reads of
+  the Store. Each LiveView process of the target's live sessions (nested ones included)
+  is asked for the async tasks in flight, its components' too, with
+  `Phoenix.LiveView.Channel.async_pids/1`: only pids come back, no socket or assigns
+  (`Debug.live_components/1` does not give a component's private data). One spawned process
+  asks them all and is killed after 1 s. Tasks in flight, no answer (a busy LiveView) or
+  an unreadable answer mean not idle. A process that exited is idle, but an event whose own LiveView exited is not `usable`. The caller's own
+  LiveView is not called and counts as not idle. The event's tasks are also checked with
+  `Process.alive?/1`.
+- **Usable**: `settled` is false while a task of the event is alive, a LiveView is not
+  idle or `quiet_ms` has not passed since the last activity. `usable` is false with the
+  first of these `reason`s that holds:
+
+  1. the event raised, or its LiveView has exited since (a crash in a `handle_info`, a
+     navigation, a closed tab: the events do not say which);
+  2. a session of the target dropped events (the time of the loss is unknown);
+  3. trimming reached the window. It is oldest first (ADR 03), so it did only when a
+     session of the window trimmed events and holds no uncounted query older than the
+     window's start;
+  4. more than 20 async tasks at the callback's start or end;
+  5. a task or process that is not the event's was running (above);
+  6. the next event closed the window;
+  7. a task of the event is alive, or a LiveView is not idle;
+  8. the event ran with tracing on and a task it started has no traced `handle_async`
+     (rate limited, trimmed, a pause, not stored yet): its queries may be missing. The
+     event stores `async_traced?` for this. A component removed before its task ended
+     never gets one, so such an event stays unusable;
+  9. the page polls: the 30 s cap, or not settled while active without a pause for more
+     than 10 s, so a caller is not told to wait for what never settles;
+  10. something ran after the silence that closed the window, before the next event:
+     within 10 s of the window's end, or at any distance when the event started tasks or
+     a callback of the window left a new one in flight;
+  11. `quiet_ms` has not passed.
+
+  The pure rules live in the internal `Report.Interaction`, the check in `Report.Idle`.
 - A target is a sid, a session map or a list of sids. A request target includes
   the LiveView sessions whose parent it is (its connected mount, `children: true`
   by default), so one call covers the dead render and the connected mount. Live
@@ -103,11 +217,12 @@ Store, built for IEx and agents:
 - N+1 groups and the `n_plus_one?` flag reuse the Ecto tab's fold (ADR 08),
   with the Ecto plugin's configured threshold unless `threshold:` is given. A group
   adds `ran_in` (its last 10 spans, newest first, as `sid`, `span`, `seq` of the
-  owning callback or nil, `view`, `component`, `callback`, `event` and the `count`
-  reached there) and `callers` (the distinct `caller` frames of its queries in those
+  owning callback or traced message or nil, `view`, `component`, `callback`, `event`,
+  `message` and the `count` reached there; a span holding several messages gives one
+  entry each) and `callers` (the distinct `caller` frames of its queries in those
   spans with counts, top 5). `markdown/2` shows both as N+1 columns.
-- Reads run in the caller's process and touch nothing else: no GenServer call,
-  no telemetry handler change. While the toolbar is disabled, or the Store is
+- Reads run in the caller's process and touch nothing else: no GenServer call (the idle
+  check of `interaction/2` aside), no telemetry handler change. While the toolbar is disabled, or the Store is
   not running, every function returns `[]` or `nil`.
 - The package ships `usage-rules.md` and an agent skill,
   `usage-rules/skills/phoenix-dev-toolbar-report/SKILL.md`, in the `usage_rules`
@@ -138,6 +253,12 @@ Store, built for IEx and agents:
 
 ## Open limits
 
+- A message not recorded (over 50 a second or 20 LiveViews, handled before the
+  tracer took the LiveView in, or still running when read) leaves its queries
+  unattributed, or `inferred` in an interaction.
+- A detached child whose first query falls inside a message of the LiveView that
+  spawned it, long before, is taken as that message's.
+
 - `?pdt_label=` needs a full page load: a live navigation to a URL with the param makes no HTTP request, so the plug never sees it.
 - Reaching the running node is up to the caller: a fresh `mix run` starts another
   VM with an empty Store. IEx in the dev server, a remote shell, Tidewave or the
@@ -155,4 +276,16 @@ Store, built for IEx and agents:
 - A raw Repo query failure in `recent_errors` has no callback context (the source is `:ecto`, no view or callback).
 - In the Markdown a dead render's and a connected mount's `mount` and `handle_params` rows look alike (same view and callback): the report does not say which session ran them.
 - `compare` reads at most 50 N+1 groups per side (summary cap): a larger set can yield false fixed or new.
+- `interaction/2`, invisible even when `usable`: a detached `Task.start` or `spawn` that
+  has not queried yet (before the event it then counts as its `callback`), a `start_async`
+  replaced by one of the same key, processes without `$callers`, work that waits on a
+  timer (`Process.send_after`) longer than `quiet_ms` and leaves no task in flight, and a
+  task started by a `handle_info` or a component `update` that stays silent more than 10 s
+  when the event itself started none and the result is read after it ended. `inferred`
+  may hold another tab's broadcast or a poll. A page the event navigates to is another
+  page. Tasks running before the event are known per socket: one the parent LiveView
+  started is not in a component event's snapshot (nor a component's in the parent's), and
+  is left out only when a callback listed it or the idle check sees it: an `assign_async`
+  in a component's `update` that ends during another socket's event counts as `inferred`. A next event still running is not captured yet, so
+  its queries read as `inferred` until it ends.
 - Assigns snapshots, client `phx:*` events and the component tree are not exposed.

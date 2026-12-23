@@ -8,6 +8,7 @@ defmodule PhoenixDevToolbar.PageData do
   alias PhoenixDevToolbar.Collector
   alias PhoenixDevToolbar.Event
   alias PhoenixDevToolbar.Session
+  alias PhoenixDevToolbar.Shell
   alias PhoenixDevToolbar.Store
 
   @type gaps :: %{
@@ -80,7 +81,7 @@ defmodule PhoenixDevToolbar.PageData do
 
   defp add_trimmed(acc, counts) do
     Enum.reduce(counts, acc, fn {plugin, %{trimmed: n}}, acc ->
-      Map.update(acc, Atom.to_string(plugin), n, &(&1 + n))
+      Map.update(acc, Shell.tab_id(plugin), n, &(&1 + n))
     end)
   end
 end

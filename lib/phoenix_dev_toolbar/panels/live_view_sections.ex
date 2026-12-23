@@ -443,6 +443,42 @@ defmodule PhoenixDevToolbar.Panels.LiveViewSections do
     """
   end
 
+  # A traced `handle_info` or `handle_async` (ADR 19).
+  defp event_row(%{event: %Event{kind: :message}} = assigns) do
+    ~H"""
+    <li
+      id={@id}
+      class={["pdt-row", @event.data.crashed? && "pdt-row--error"]}
+      {row_attrs("message", @event,
+        "data-pdt-callback": Atom.to_string(@event.data.callback),
+        "data-pdt-message": @event.data.message,
+        "data-pdt-error": @event.data.crashed?,
+        "data-pdt-queries": @event.data[:queries],
+        "data-pdt-skipped": skipped(@event.data)
+      )}
+    >
+      <div class="pdt-row__head">
+        <code>{message_label(@event.data)}</code>
+        <span class="pdt-time">{duration(@event.duration)}</span>
+      </div>
+      <div class="pdt-row__meta">
+        <.phase_tag event={@event} root={@root} />
+        <span :if={@event.data[:queries]} class="pdt-tag">
+          {query_count(@event.data.queries)}
+        </span>
+        <span
+          :if={skipped(@event.data)}
+          class="pdt-tag pdt-tag--warn"
+          title="Messages of this LiveView not recorded since its previous one (at most 50 a second)"
+        >
+          {skipped(@event.data)} not recorded before
+        </span>
+      </div>
+      <pre :if={@event.data.crashed?} class="pdt-error">crashed</pre>
+    </li>
+    """
+  end
+
   defp event_row(%{event: %Event{kind: :client}} = assigns) do
     ~H"""
     <li id={@id} class="pdt-row" {row_attrs("client", @event, "data-pdt-event": @event.data.type)}>
@@ -568,6 +604,9 @@ defmodule PhoenixDevToolbar.Panels.LiveViewSections do
   def label(:other), do: "other"
   def label({:render, component, nil}), do: render_label(%{component: component})
 
+  def label({callback, component, message}) when callback in [:handle_info, :handle_async],
+    do: message_label(%{callback: callback, component: component, message: message})
+
   def label({callback, subject, event}),
     do: label(%{callback: callback, component: subject, event: event})
 
@@ -578,6 +617,21 @@ defmodule PhoenixDevToolbar.Panels.LiveViewSections do
     |> Enum.reject(&is_nil/1)
     |> Enum.join(" ")
   end
+
+  # The tag is a display string already (ADR 19): not inspected again.
+  defp message_label(%{callback: callback, message: message} = data) do
+    subject = Profile.subject(data)
+
+    [subject && short(subject), Atom.to_string(callback), message]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join(" ")
+  end
+
+  defp skipped(%{skipped: skipped}) when skipped > 0, do: skipped
+  defp skipped(_data), do: nil
+
+  defp query_count(1), do: "1 query"
+  defp query_count(count), do: "#{count} queries"
 
   defp render_label(%{component: nil}), do: "render"
   defp render_label(%{component: component}), do: short(component) <> " render"

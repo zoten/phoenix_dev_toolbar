@@ -24,6 +24,14 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
   @group_by %{"caller" => :caller, "origin" => :origin, "callback" => :callback, "sql" => :sql}
   # What `Session.new_sid/0` makes (12 random bytes, URL-safe Base64).
   @captured_sid_shape ~r/\A[A-Za-z0-9_-]{16}\z/
+  @transaction_sorts %{"time" => :time, "longest" => :longest, "idle" => :idle}
+  # Locks listed per transaction, and per side of a lock conflict, in a compact
+  # result: the ones a finding names are always kept.
+  @transaction_locks 30
+  @side_locks 10
+  @page_findings 20
+  # Carried by every locks answer, empty or not (ADR 20).
+  @unseen "Not seen: locks of untracked processes (jobs, other nodes, psql), foreign key and unique index locks, triggers and functions, repos other than Postgres, a row named otherwise than by id or the same SQL, a search_path set outside the transaction. An empty answer does not mean no contention."
 
   @sid_prop %{
     "type" => "string",
@@ -43,7 +51,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       tool(
         "list_pages",
         "List captured pages",
-        "Lists the pages the toolbar captured, newest first, each with a panel_url. A request row lists its connected LiveView sessions in live_views (sid, view, path, started_at, events; at most 10, live_views_more when cut). Rows carry label (the actor, set by the app's label: config or ?pdt_label=name on a request); filter with label or view (newest page for a path or view: limit: 1). Rows leave out the owner pid unless verbose: true. Pass the request sid to the page tools: they cover its LiveViews, and a connected-mount sid reads as its page.",
+        "Lists the pages the toolbar captured, newest first, each with a panel_url. A request row lists its connected LiveView sessions in live_views (sid, view, path, started_at, events; at most 10, live_views_more when cut). Rows carry label (the actor, set by the app's label: config or ?pdt_label=name on a request); filter with label or view (newest page for a path or view: limit: 1). Rows leave out the owner pid unless verbose: true. Pass the request sid to the page tools: they cover its LiveViews, and a connected-mount sid reads as its page. project_root is the directory of the checkout the server runs (null when unknown). When several dev servers run, compare project_root with your working directory before trusting a result.",
         %{
           "path" => @path_prop,
           "path_prefix" => %{
@@ -81,7 +89,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       tool(
         "page_summary",
         "Summarize a page",
-        "A compact page at a glance: request, query count and time, N+1 findings, slowest queries and callbacks, errors. Query counts leave out framework noise (such as Phoenix.Ecto.CheckRepoStatus), counted in queries.noise. Items carry no SQL, params or assigns: pass verbose: true, or use page_queries and page_callbacks, for detail.",
+        "A compact page at a glance: request, query count and time, N+1 findings, slowest queries and callbacks, errors. Query counts leave out framework noise (such as Phoenix.Ecto.CheckRepoStatus), counted in queries.noise. Transaction statements (begin, commit, rollback) are left out of counts too, counted in queries.transactions. Items carry no SQL, params or assigns: pass verbose: true, or use page_queries and page_callbacks, for detail. project_root is the directory of the checkout the server runs (null when unknown). When several dev servers run, compare project_root with your working directory before trusting a result.",
         %{
           "sid" => @sid_prop,
           "path" => @path_prop,
@@ -96,7 +104,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       tool(
         "page_queries",
         "List a page's Ecto queries",
-        "The Ecto queries run for a page, with SQL, timings, origin (the Repo call site), caller (the LiveView, controller or on_mount frame that led to it; needs the repo's stacktrace: true), and the callback and event they ran in (span is the callback's seq group, as in page_callbacks; callback is request for a query outside any LiveView callback). noise tags framework queries (check_repo_status: Phoenix.Ecto.CheckRepoStatus), which page_summary leaves out of its counts. Rows are compact by default (no params, times, stacktrace or timestamp; sql cut to 160 bytes, sql_truncated says when): pass verbose: true for full rows. Filter with callback (e.g. handle_event, request), event, span, seq_from and seq_to (inclusive); total counts the filtered rows. group_by (caller, origin, callback or sql) returns groups instead of rows: each with key, count, total_us, n_plus_one and the first query's sql, most queries first (noise left out); limit applies to groups, total counts groups and queries_total the queries grouped. verbose does not apply to groups, and sort is checked then ignored. Use it to see where the queries of one click go: group_by caller with event, then read the rows of one group with verbose.",
+        "The Ecto queries run for a page, with SQL, timings, origin (the Repo call site), caller (the LiveView, controller or on_mount frame that led to it; needs the repo's stacktrace: true), and the callback and event they ran in (span is the callback's seq group, as in page_callbacks; callback is request for a query outside any LiveView callback). With the LiveView plugin's trace_messages: true (OTP 27+), a query run by a handle_info or handle_async has callback handle_info or handle_async and message, the message's tag (null otherwise). noise tags framework queries (check_repo_status: Phoenix.Ecto.CheckRepoStatus), which page_summary leaves out of its counts. transaction marks begin, commit and rollback statements: kept in rows, left out of page_summary's counts and of groups. txn is the seq of the transaction the query ran in (see page_transactions), lock the database lock it asked for (mode, tables; explicit false is the row lock of an UPDATE or DELETE; row the rows by id, such as id = 1, null when the statement does not surely name them). Rows are compact by default (no params, times, stacktrace or timestamp; sql cut to 160 bytes, sql_truncated says when): pass verbose: true for full rows. Filter with callback (e.g. handle_event, request), event, span, seq_from and seq_to (inclusive); total counts the filtered rows. group_by (caller, origin, callback or sql) returns groups instead of rows: each with key, count, total_us, n_plus_one and the first query's sql, most queries first (noise left out); limit applies to groups, total counts groups and queries_total the queries grouped. verbose does not apply to groups, and sort is checked then ignored. Use it to see where the queries of one click go: group_by caller with event, then read the rows of one group with verbose.",
         Map.merge(page_props(), %{
           "limit" => int_prop("Maximum queries to return.", 1, 200, 50),
           "offset" => offset_prop(),
@@ -129,7 +137,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       tool(
         "page_callbacks",
         "List a page's LiveView callbacks",
-        "The LiveView and LiveComponent callbacks of a page (mount, handle_event, ...) with timings and assigns changes. Filter with callback (e.g. handle_event) and event. inferred: true entries stand for handle_info (or async task) queries no callback owns: their duration_us is null, never 0, so sum with a default; sort: \"slowest\" puts them last.",
+        "The LiveView and LiveComponent callbacks of a page (mount, handle_event, ...) with timings and assigns changes. Filter with callback (e.g. handle_event, handle_info) and event. With the LiveView plugin's trace_messages: true (OTP 27+), every traced handle_info and handle_async is an entry too: inferred false, its duration_us, its queries, message (the tag only: an atom, a tuple's first atom, a broadcast's event, or the handle_async key) and error crashed when it crashed. inferred: true entries stand for the queries neither a callback nor a traced message owns (without tracing, all handle_info and handle_async; with it, async tasks and messages not recorded): their duration_us is null, never 0, so sum with a default; sort: \"slowest\" puts them last.",
         Map.merge(page_props(), %{
           "limit" => int_prop("Maximum callbacks to return.", 1, 200, 50),
           "offset" => offset_prop(),
@@ -142,9 +150,72 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
         })
       ),
       tool(
+        "page_interaction",
+        "Count the queries of one click",
+        "Trigger the event once in a browser, keep the page open, wait a second, call this; when usable is false, do what reason says. Counts the queries one LiveView event caused, a number to pin as a test budget: the newest handle_event of the page, or the newest named event. total is split into buckets that do not overlap: callback (run by the event's callback; certain except for a detached process of an earlier event that had not queried yet), tasks (by the async tasks it started, certain; started says how many; with the LiveView plugin's trace_messages: true also in the handle_async of those tasks), follow_up (in other callbacks and renders of the window, likely), inferred (no callback owns them: handle_info, and handle_async without tracing; a guess, which may hold another tab's broadcast or a poll). Tracing (trace_messages: true, OTP 27+) also names the message of each group, and a message without a query keeps the window open. The window ends at the page's next event or after quiet_ms without activity; the event's own task queries always count. transactions and noise are counted apart. groups lists the queries by bucket, caller and SQL. An unusable result still has its numbers: do not pin them. A test's count can differ: seed data, caches, job settings such as Oban inline, the dead render, and async work the test does not wait for. What stays invisible even when usable: a detached Task.start or spawn that has not queried yet, a start_async replaced by the same key, a timer (Process.send_after) that has not fired, processes without $callers.",
+        Map.merge(page_props(), %{
+          "event" => %{
+            "type" => "string",
+            "description" => "The LiveView event's name, e.g. save. Default: the newest event."
+          },
+          "quiet_ms" =>
+            int_prop(
+              "Silence that ends the window, in milliseconds. Raise it when a task runs long without a query before its handle_async.",
+              50,
+              10_000,
+              500
+            )
+        })
+      ),
+      tool(
+        "page_transactions",
+        "List a page's transactions and locks",
+        "Use it for a deadlock, a lock timeout, a page that blocks others or waits, or a transaction open too long. The database transactions of a page, grouped from its queries: outcome (commit, rollback, open, lost), how long each held its connection, and locks, the database locks in the order they were taken (order). mode: for_update, for_no_key_update, for_share, for_key_share; write is the row lock an UPDATE, DELETE or upsert takes without saying so (explicit false); table lock modes; exclusive or shared advisory locks (scope advisory_xact ends with the transaction, advisory_session only with an unlock). Locks are read for Postgres repos only (locks_note says so otherwise). released_by says what ended a lock (transaction_end, error, rollback_to_savepoint, unlock), held_certain false that the end is not proven (an error that a savepoint may have caught, keeping the lock; a lost connection or session); result unknown that the row count cannot tell. open_for_us is how long an open transaction has been open now, while held_us of an open one ends at its last statement. tables is empty when unknown; row names the rows by id (id = 1) when the WHERE surely does, the same row across different statements (a Repo.update and a SELECT FOR UPDATE), else null; rows is the redacted params preview. held_us is the time from the end of begin to the last statement; on a lock, from the end of its query to the release. idle_us is the part of held_us with no SQL running (Elixir holding the locks), longest_gap the longest such silence and after which query. requested_us is when the lock was asked for, from the end of begin; duration_us of a lock includes any wait. null means unknown, never zero. findings says what is wrong, one sentence each, with certain: true for what the database said or the statements prove, false for an inference from timing or order (waited, opposite_order), which the text words as likely. waited is listed from 10 ms behind the holder. Findings come most severe first, then by time lost; findings_total counts them all. Findings about other pages come from lock_conflicts. Not seen: locks of processes the toolbar does not track (background jobs, other nodes, a psql session), foreign key and unique index locks, triggers and functions, so no finding does not mean no contention. Tables with one name picked by a search_path set outside the transaction read as one. Rows are compact (sql cut to 160 bytes, no statements): pass verbose: true for every statement.",
+        Map.merge(page_props(), %{
+          "limit" => int_prop("Maximum transactions to return.", 1, 100, 20),
+          "offset" => offset_prop(),
+          "sort" => %{
+            "type" => "string",
+            "enum" => Map.keys(@transaction_sorts),
+            "default" => "time",
+            "description" =>
+              "time (oldest first), longest (held_us first) or idle (idle_us first)."
+          },
+          "locks_only" => %{
+            "type" => "boolean",
+            "description" => "Only transactions that took a lock or have a finding.",
+            "default" => false
+          },
+          "verbose" => %{
+            "type" => "boolean",
+            "description" => "Add every statement, and full SQL and params on the locks.",
+            "default" => false
+          }
+        })
+      ),
+      tool(
+        "lock_conflicts",
+        "Find lock conflicts across pages",
+        "Use it first for a deadlock, a lock timeout, a page blocking others or a transaction open too long: the other side is usually another tab or user, which no page tool shows. Lock findings across every captured page, most severe first: deadlock, lock_timeout and serialization (the database said so), waited (a lock query ended as the transaction holding the same row did, 10 ms or more of it behind that transaction; shorter is not listed), opposite_order (two processes take the same two locks the other way round: the usual cause of a deadlock), session_advisory, lock_outside_transaction (released at once) and held_idle (locks held with no SQL running). text is one sentence you can quote. certain: false is an inference from timing or order, never a fact. sides name each page (path, sid, panel_url), the query (seq) and its transaction (txn), the callback, event and origin, and its locks in order (row names the rows by id when known) with held_us (on a lock, from the end of its query to the release) and requested_us (from the end of begin). Not seen: locks of processes the toolbar does not track (background jobs, other nodes, a psql session), foreign key and unique index locks, triggers and functions, so an empty result does not mean no contention. Locks are read for Postgres repos only. note says what was read.",
+        %{
+          "since" => %{
+            "type" => "string",
+            "description" =>
+              "Only queries after this: a sid from an earlier list_pages or page_summary (after that page started, never that page's own, to check a fix) or an ISO 8601 timestamp."
+          },
+          "limit" => int_prop("Maximum findings to return.", 1, 50, 20),
+          "offset" => offset_prop(),
+          "verbose" => %{
+            "type" => "boolean",
+            "description" => "Full SQL, params and every lock of each side.",
+            "default" => false
+          }
+        }
+      ),
+      tool(
         "page_n_plus_one",
         "Find N+1 queries on a page",
-        "Repeated queries (same SQL from the same origin) found on a page. ran_in names the callbacks each repeated in (view, callback, event, seq, count); callers lists the distinct caller frames (the LiveView, controller or on_mount code above the Repo call) with counts, most frequent first.",
+        "Repeated queries (same SQL from the same origin) found on a page. ran_in names the callbacks and traced messages each repeated in (view, callback, event, message, seq, count); callers lists the distinct caller frames (the LiveView, controller or on_mount code above the Repo call) with counts, most frequent first.",
         page_props()
       ),
       tool(
@@ -325,7 +396,9 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       filter = PageLookup.filter(path: path, path_prefix: prefix) ++ since ++ label_filter(label)
       pages = pages(filter, view, verbose, limit, offset)
 
-      {:ok, %{"pages" => Enum.map(pages, &Map.put(&1, :panel_url, panel_url(opts, &1.sid)))}}
+      rows = Enum.map(pages, &Map.put(&1, :panel_url, panel_url(opts, &1.sid)))
+
+      {:ok, %{"pages" => rows, "project_root" => project_root(opts)}}
     end
   end
 
@@ -338,7 +411,9 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
 
         summary ->
           {:ok,
-           summary |> drop_owner(:session, verbose) |> Map.put(:panel_url, panel_url(opts, sid))}
+           summary
+           |> drop_owner(:session, verbose)
+           |> Map.merge(%{panel_url: panel_url(opts, sid), project_root: project_root(opts)})}
       end
     end
   end
@@ -419,6 +494,68 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
     end
   end
 
+  defp execute("page_interaction", args, opts) do
+    with {:ok, event} <- string_arg(args, "event"),
+         {:ok, quiet_ms} <- int_arg(args, "quiet_ms", 500, 50, 10_000),
+         {:ok, sid} <- resolve(args) do
+      case Report.interaction(sid, event: event, quiet_ms: quiet_ms) do
+        nil -> {:error, no_event(sid, event)}
+        result -> {:ok, Map.merge(result, %{sid: sid, panel_url: panel_url(opts, sid)})}
+      end
+    end
+  end
+
+  defp execute("page_transactions", args, opts) do
+    with {:ok, limit} <- int_arg(args, "limit", 20, 1, 100),
+         {:ok, offset} <- offset_arg(args),
+         {:ok, sort} <- transaction_sort_arg(args),
+         {:ok, locks_only} <- bool_arg(args, "locks_only"),
+         {:ok, verbose} <- bool_arg(args, "verbose"),
+         {:ok, sid} <- resolve(args) do
+      read = Report.transactions(sid, sort: sort, verbose: verbose)
+      all = locked(read, locks_only)
+      shown = all |> Enum.drop(offset) |> Enum.take(limit)
+      findings = Report.lock_findings(sid, limit: nil)
+
+      {:ok,
+       %{
+         "sid" => sid,
+         "panel_url" => panel_url(opts, sid),
+         "total" => length(all),
+         "returned" => length(shown),
+         "findings" => Enum.take(findings, @page_findings),
+         "findings_total" => length(findings),
+         "note" => note(1, length(read)),
+         "transactions" => Enum.map(shown, &compact_transaction(&1, verbose))
+       }}
+    end
+  end
+
+  defp execute("lock_conflicts", args, opts) do
+    with {:ok, since} <- since_arg(args),
+         {:ok, limit} <- int_arg(args, "limit", 20, 1, 50),
+         {:ok, offset} <- offset_arg(args),
+         {:ok, verbose} <- bool_arg(args, "verbose") do
+      {all, read} = Report.lock_conflicts_read(Keyword.put(since, :limit, nil))
+
+      shown =
+        all
+        |> Enum.drop(offset)
+        |> Enum.take(limit)
+        |> Enum.map(fn conflict ->
+          %{conflict | sides: Enum.map(conflict.sides, &side(&1, conflict.seqs, verbose, opts))}
+        end)
+
+      {:ok,
+       %{
+         "total" => length(all),
+         "returned" => length(shown),
+         "note" => note(read.pages, read.transactions),
+         "conflicts" => shown
+       }}
+    end
+  end
+
   defp execute("page_n_plus_one", args, opts) do
     with {:ok, sid} <- resolve(args) do
       {:ok,
@@ -463,6 +600,14 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       {:ok, %{"total" => length(all), "returned" => length(errors), "errors" => errors}}
     end
   end
+
+  defp locked(transactions, false), do: transactions
+
+  defp locked(transactions, true),
+    do: Enum.filter(transactions, &(&1.locks != [] or &1.findings != []))
+
+  defp note(pages, transactions),
+    do: "Read #{pages} page(s) and #{transactions} transaction(s). " <> @unseen
 
   # Without an explicit sid, a newest capture that cannot be read (a curl, a dead
   # render, a closed tab) yields to the newest page at the same path with a live
@@ -737,7 +882,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
     end
   end
 
-  @compact_keys ~w(seq sid span callback event origin caller duration_us rows source n_plus_one? noise error)a
+  @compact_keys ~w(seq sid span callback message event origin caller duration_us rows source n_plus_one? noise transaction txn lock error)a
   @sql_preview 160
 
   defp compact(row, true), do: row
@@ -748,6 +893,50 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
     row
     |> Map.take(@compact_keys)
     |> Map.merge(%{sql: row.sql && sql, sql_truncated: is_binary(row.sql) and sql != row.sql})
+  end
+
+  # A transaction's findings are told in full once, beside the rows.
+  defp compact_transaction(transaction, true), do: transaction
+
+  defp compact_transaction(transaction, false) do
+    seqs = Enum.flat_map(transaction.findings, & &1.seqs)
+    findings = Enum.map(transaction.findings, &Map.take(&1, [:kind, :certain, :seqs]))
+
+    compact_locks(%{transaction | findings: findings}, seqs, @transaction_locks)
+  end
+
+  defp compact_locks(%{locks: locks} = item, seqs, max) do
+    shown = Enum.filter(locks, &(&1.order <= max or &1.seq in seqs))
+
+    item
+    |> Map.merge(%{locks: Enum.map(shown, &compact_lock/1), locks_total: length(locks)})
+  end
+
+  defp compact_lock(lock) do
+    sql = cut(lock.sql)
+
+    lock
+    |> Map.merge(%{sql: sql, rows: cut(lock.rows)})
+    |> Map.put(:sql_truncated, sql != lock.sql)
+  end
+
+  defp cut(nil), do: nil
+  defp cut(text), do: Truncate.prefix(text, @sql_preview)
+
+  defp side(side, seqs, verbose, opts) do
+    side
+    |> compact_side(seqs, verbose)
+    |> Map.put(:panel_url, panel_url(opts, side.page_sid))
+  end
+
+  defp compact_side(side, _seqs, true), do: side
+  defp compact_side(side, seqs, false), do: compact_locks(side, seqs, @side_locks)
+
+  defp transaction_sort_arg(args) do
+    case Map.get(args, "sort", "time") do
+      name when is_map_key(@transaction_sorts, name) -> {:ok, @transaction_sorts[name]}
+      _other -> {:error, "sort: one of time, longest or idle."}
+    end
   end
 
   # Filters as Report options: strings stay strings (never atoms), integers
@@ -1011,12 +1200,42 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
   defp int_got(value) when is_integer(value), do: Integer.to_string(value)
   defp int_got(value), do: kind(value)
 
+  # Why `page_interaction` has nothing to read: the page's events, newest first.
+  @event_names 10
+
+  defp no_event(sid, event) do
+    names =
+      sid
+      |> Report.callbacks(callback: "handle_event")
+      |> Enum.reverse()
+      |> Enum.map(& &1.event)
+      |> Enum.uniq()
+      |> Enum.take(@event_names)
+
+    no_event_message(names, event)
+  end
+
+  defp no_event_message([], _event),
+    do:
+      "No LiveView event is captured on this page: a curl or dead render capture has none. " <>
+        "Open the page in a browser, trigger the event, then call again."
+
+  defp no_event_message(_names, nil),
+    do: "No LiveView event could be read on this page: call again."
+
+  defp no_event_message(names, event),
+    do:
+      "No #{inspect(String.slice(event, 0, 128))} event on this page. " <>
+        "Captured events: #{Enum.map_join(names, ", ", &inspect/1)}."
+
   defp no_page, do: "No page captured. " <> @no_page_hint
 
   defp no_page_at(path) do
     "No captured page at #{String.slice(path, 0, 200)}. list_pages shows the captured paths; " <>
       "a live patch keeps its LiveView's mount path. Captured data expires after 10 minutes."
   end
+
+  defp project_root(opts), do: Keyword.get(opts, :project_root)
 
   defp panel_url(opts, sid), do: Keyword.get(opts, :base_url, "") <> "/panel?sid=" <> sid
 end

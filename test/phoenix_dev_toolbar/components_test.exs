@@ -75,6 +75,26 @@ defmodule PhoenixDevToolbar.ComponentsTest do
       render_component(&Components.query_row/1, id: "q1", event: event, root: "root")
     end
 
+    test "a transaction statement is tagged, attributed and dimmed" do
+      html = query_html(%{sql: "commit"}, "root")
+      document = LazyHTML.from_fragment(html)
+
+      assert [_] =
+               Enum.to_list(
+                 LazyHTML.query(
+                   document,
+                   "li.pdt-row--noise[data-pdt-transaction=commit] #pdt-transaction-1"
+                 )
+               )
+
+      assert [": Transaction control" <> _] = sr_texts(html, "#pdt-transaction-1")
+      refute html =~ "data-pdt-noise"
+    end
+
+    test "other queries carry no transaction tag" do
+      refute query_html(%{}, "root") =~ "data-pdt-transaction"
+    end
+
     test "phase tags explain HTTP and live" do
       assert [": Ran during the HTTP request" <> _] =
                sr_texts(query_html(%{}, "root"), "[data-pdt-phase=http]")

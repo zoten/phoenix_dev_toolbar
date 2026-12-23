@@ -147,8 +147,9 @@ defmodule PhoenixDevToolbar.Plugin do
     end
   end
 
-  # `:client` tags the LiveView tab's own client events.
-  @reserved_ids [:client]
+  # `:client` tags the LiveView tab's own client events, `:live_view_message` the
+  # message tracer's (ADR 19).
+  @reserved_ids [:client, :live_view_message]
 
   @doc false
   @spec id!(term()) :: atom()

@@ -27,13 +27,13 @@ defmodule PhoenixDevToolbar.PanelLayout do
     do: "Nothing captured yet: load a page, then reload this panel."
 
   def empty_text({:gated, :mcp_off}) do
-    "Opening the newest page is limited to this machine. Open the panel from the page's toolbar. " <>
+    "Opening the newest page is limited to this machine. Open the panel from the page's toolbar, or with `?sid=`. " <>
       "(MCP is off, so `mcp: [clients: [...]]` would also turn it on)"
   end
 
   def empty_text({:gated, _path}) do
     "Opening the newest page is limited to this machine. Open the panel from the page's toolbar, " <>
-      "or allow this client with `mcp: [clients: [...]]` in the toolbar config."
+      "or with `?sid=`, or allow this client with `mcp: [clients: [...]]` in the toolbar config."
   end
 
   def empty_text({:sid, _path}),

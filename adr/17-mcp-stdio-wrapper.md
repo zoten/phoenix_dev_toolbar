@@ -73,3 +73,5 @@ Compilation must not print to stdout: see Open limits.
 - Startup cost: a `mix` boot per agent session (about a second).
 - A server on another machine or in a container needs `--url`, as the HTTP
   client config does today.
+- Serving several checkouts, one dev server each, needs a `port` argument per
+  tool call.

@@ -5,13 +5,17 @@ defmodule PhoenixDevToolbar.LiveViewCompat do
 
   require Logger
 
+  alias Phoenix.LiveView.Channel
   alias Phoenix.LiveView.Socket
   alias PhoenixDevToolbar.LiveViewCompat
   alias PhoenixDevToolbar.Truncate
 
   @push_names 10
   @name_bytes 128
+  @async_pids 20
   @warned {LiveViewCompat, :warned, :push_events}
+  @warned_async {LiveViewCompat, :warned, :async}
+  @warned_in_flight {LiveViewCompat, :warned, :in_flight}
 
   @type info :: %{
           id: String.t(),
@@ -126,20 +130,93 @@ defmodule PhoenixDevToolbar.LiveViewCompat do
   defp name(name) when is_binary(name), do: Truncate.string(name, @name_bytes)
   defp name(name), do: name |> Truncate.inspect_value(limit: 5, printable_limit: 64) |> name()
 
+  @doc """
+  The pids of the async tasks in flight (`start_async`, `assign_async`,
+  `stream_async`) of a LiveView or LiveComponent socket, at most #{@async_pids}.
+
+  Reads `socket.private.live_async` (`key => {ref, pid, kind}`), private to
+  LiveView. Any other shape gives `[]` and logs one warning per node.
+  """
+  @spec async_pids(Socket.t()) :: [pid()]
+  def async_pids(%Socket{} = socket), do: socket |> async_tasks() |> Enum.map(&elem(&1, 0))
+
+  @doc """
+  `async_pids/1` with each task's ref, the one its `handle_async` is called
+  with (ADR 19).
+  """
+  @spec async_tasks(Socket.t()) :: [{pid(), reference()}]
+  def async_tasks(%Socket{private: %{live_async: %{} = async}}),
+    do: async |> :maps.iterator() |> :maps.next() |> take_async(@async_pids, [])
+
+  def async_tasks(%Socket{private: %{live_async: _other}}), do: async_unavailable()
+  def async_tasks(%Socket{}), do: []
+
+  @doc "Whether the socket holds more tasks than `async_pids/1` lists."
+  @spec async_overflow?(Socket.t()) :: boolean()
+  def async_overflow?(%Socket{private: %{live_async: %{} = async}}),
+    do: map_size(async) > @async_pids
+
+  def async_overflow?(%Socket{}), do: false
+
+  @doc """
+  Whether the LiveView process `pid` has async tasks in flight, its own or its
+  LiveComponents'. A `GenServer.call` into the LiveView, without a timeout on
+  LiveView 1.2: call it from a process that can be killed. A process that is
+  gone has none.
+
+  Uses `Phoenix.LiveView.Channel.async_pids/1`, private to LiveView (it copies
+  no socket and no assigns). Without it, or with another answer, the tasks are
+  unknown and reported as in flight, with one warning per node.
+  """
+  @spec async_in_flight?(pid()) :: boolean()
+  def async_in_flight?(pid) when is_pid(pid) do
+    case Code.ensure_loaded?(Channel) and function_exported?(Channel, :async_pids, 1) do
+      true -> pid |> Channel.async_pids() |> in_flight()
+      false -> in_flight(:unavailable)
+    end
+  catch
+    :exit, _reason -> false
+  end
+
+  defp in_flight({:ok, pids}) when is_list(pids), do: pids != []
+
+  defp in_flight(_other) do
+    warn_once(@warned_in_flight, "async tasks of a LiveView unreadable", "live_async")
+    true
+  end
+
+  # Walks the map entry by entry: a huge one never becomes a list.
+  defp take_async(:none, _left, tasks), do: tasks
+  defp take_async(_next, 0, tasks), do: tasks
+
+  defp take_async({_key, {ref, pid, _kind}, iterator}, left, tasks)
+       when is_pid(pid) and is_reference(ref),
+       do: take_async(:maps.next(iterator), left - 1, [{pid, ref} | tasks])
+
+  defp take_async(_other, _left, _tasks), do: async_unavailable()
+
+  defp async_unavailable do
+    warn_once(@warned_async, "async tasks unavailable", "live_async")
+    []
+  end
+
   defp unavailable do
-    case :persistent_term.get(@warned, false) do
+    warn_once(@warned, "push_event names unavailable", "live_temp")
+    :unavailable
+  end
+
+  defp warn_once(key, what, private) do
+    case :persistent_term.get(key, false) do
       true ->
-        :unavailable
+        :ok
 
       false ->
-        :persistent_term.put(@warned, true)
+        :persistent_term.put(key, true)
 
         Logger.warning(
-          "[phoenix_dev_toolbar] push_event names unavailable: phoenix_live_view " <>
-            "#{Application.spec(:phoenix_live_view, :vsn)} changed socket.private.live_temp"
+          "[phoenix_dev_toolbar] #{what}: phoenix_live_view " <>
+            "#{Application.spec(:phoenix_live_view, :vsn)} changed socket.private.#{private}"
         )
-
-        :unavailable
     end
   end
 
@@ -159,6 +236,8 @@ defmodule PhoenixDevToolbar.LiveViewCompat do
   @spec reset_warnings() :: :ok
   def reset_warnings do
     _ = :persistent_term.erase(@warned)
+    _ = :persistent_term.erase(@warned_async)
+    _ = :persistent_term.erase(@warned_in_flight)
     :ok
   end
 end

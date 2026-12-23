@@ -5,15 +5,18 @@ defmodule PhoenixDevToolbar.Profile do
   # so they survive the Store trimming old events.
   #
   # One row per `{callback, subject, event}` (subject: the component or nested
-  # LiveView, nil for the page's LiveView); renders are `{:render, component,
+  # LiveView, nil for the page's LiveView; a traced message's tag stands for the
+  # event, ADR 19); renders are `{:render, component,
   # nil}` (`nil` component: the LiveView itself). Event names come from the
   # client, so the number of rows is capped: past @max_keys, new keys share the
-  # `:other` row.
+  # `:other` row. Message tags have a smaller share, @max_messages: a page's
+  # broadcasts may each have their own.
 
   alias PhoenixDevToolbar.Event
   alias PhoenixDevToolbar.Profile
 
   @max_keys 100
+  @max_messages 50
 
   defstruct rows: %{}
 
@@ -44,6 +47,9 @@ defmodule PhoenixDevToolbar.Profile do
 
   def add(%Profile{} = profile, %Event{plugin: :live_view, kind: :render, data: data} = event),
     do: put(profile, {:render, data.component, nil}, 1, event.duration || 0)
+
+  def add(%Profile{} = profile, %Event{plugin: :live_view_message, data: data} = event),
+    do: put(profile, {data.callback, subject(data), data.message}, 1, event.duration || 0)
 
   def add(%Profile{} = profile, %Event{}), do: profile
 
@@ -82,5 +88,19 @@ defmodule PhoenixDevToolbar.Profile do
 
   defp bounded_key(rows, key) when is_map_key(rows, key), do: key
   defp bounded_key(rows, _key) when map_size(rows) >= @max_keys, do: :other
+
+  defp bounded_key(rows, {callback, _subject, _tag} = key)
+       when callback in [:handle_info, :handle_async] do
+    case Enum.count(rows, &message_row?/1) >= @max_messages do
+      true -> :other
+      false -> key
+    end
+  end
+
   defp bounded_key(_rows, key), do: key
+
+  defp message_row?({{callback, _subject, _tag}, _figures}),
+    do: callback in [:handle_info, :handle_async]
+
+  defp message_row?(_other), do: false
 end

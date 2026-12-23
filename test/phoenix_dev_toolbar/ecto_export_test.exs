@@ -43,6 +43,36 @@ defmodule PhoenixDevToolbar.EctoExportTest do
   defp json_safe?(value) when is_boolean(value) or is_nil(value), do: true
   defp json_safe?(_value), do: false
 
+  test "full: transaction statements are marked, so a count can leave them out" do
+    export = build([query(1, sql: "begin"), query(2), query(3, sql: "commit")], :full)
+    assert Enum.map(export["queries"], & &1["transaction"]) == ["begin", nil, "commit"]
+  end
+
+  test "full: the transaction and the lock of each query" do
+    events = [
+      query(1, sql: "begin"),
+      query(2, sql: ~s|UPDATE "users" SET "a" = 1|, explain: {:no, :not_select}),
+      query(3, sql: "commit")
+    ]
+
+    events = Enum.map(events, &put_in(&1.data.repo, DemoWeb.PostgresRepo))
+    events = List.update_at(events, 1, &put_in(&1.data.times, %{query_time: 1}))
+    events = List.update_at(events, 2, &put_in(&1.data.times, %{query_time: 1}))
+
+    assert [first, update, _commit] = build(events, :full)["queries"]
+    assert first["txn"] == 1
+    assert update["txn"] == 1
+
+    assert update["lock"] == %{
+             "mode" => "write",
+             "tables" => ["users"],
+             "explicit" => false,
+             "row" => nil
+           }
+
+    assert json_safe?(update)
+  end
+
   test "short: sql, params and location per query, oldest first" do
     export = build([query(2), query(1)], :short)
 
@@ -77,6 +107,8 @@ defmodule PhoenixDevToolbar.EctoExportTest do
              "times" => %{"query_time" => 100, "queue_time" => 20},
              "caller" => false,
              "n_plus_one" => false,
+             "noise" => nil,
+             "transaction" => nil,
              "stacktrace" => ["lib/app.ex:10: App.list/0", "lib/app.ex:2: App.run/0"],
              "explain" => %{"status" => "not_requested"}
            } = http

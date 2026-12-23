@@ -40,6 +40,10 @@ defmodule PhoenixDevToolbar.Store do
   @limits_key {Store, :limits}
   @seq_key {Store, :seq}
 
+  # Message events (ADR 19) past their caps are counted per plugin only: the
+  # session's `trimmed` says queries or callbacks may be missing.
+  @untallied :live_view_message
+
   # After the first overflow, re-request a trim every @trim_every inserts.
   @trim_every 64
 
@@ -217,6 +221,18 @@ defmodule PhoenixDevToolbar.Store do
     end
   rescue
     # Tables missing while the Store restarts: the event is lost, nothing else.
+    ArgumentError -> :no_session
+  end
+
+  @doc """
+  Stores an event outside the session's `events_per_second` budget, which it
+  neither uses nor waits for. Only for a writer with a bound of its own (the
+  MessageTracer, ADR 19).
+  """
+  @spec insert_unmetered(Session.sid(), Event.t()) :: :ok | :no_session
+  def insert_unmetered(sid, %Event{} = event) when is_binary(sid) do
+    do_insert(sid, event, limits())
+  rescue
     ArgumentError -> :no_session
   end
 
@@ -432,7 +448,7 @@ defmodule PhoenixDevToolbar.Store do
       |> Enum.each(fn {plugin, n} -> bump_plugin(sid, plugin, -n, n) end)
 
       trimmed = length(rows)
-      bump_by(sid, 5, trimmed)
+      bump_by(sid, 5, Enum.count(rows, fn {_seq, plugin} -> plugin != @untallied end))
       bump_by(sid, 3, -trimmed)
       trim(sid, scope, max)
     end

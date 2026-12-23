@@ -28,6 +28,33 @@ defmodule PhoenixDevToolbar.ConfigUiTest do
     end
   end
 
+  describe "inject?/0" do
+    test "is true unless the value is exactly false, silently" do
+      delete_app_env(:inject)
+      assert Config.inject?()
+
+      for value <- [true, nil, "false", 0, :off] do
+        put_app_env(:inject, value)
+        assert capture_log(fn -> assert Config.inject?() end) == ""
+      end
+
+      put_app_env(:inject, false)
+      refute Config.inject?()
+    end
+
+    test "warn_ui/0 is silent for a boolean and warns once about anything else" do
+      for value <- [true, false] do
+        put_app_env(:inject, value)
+        refute capture_log(fn -> Config.warn_ui() end) =~ "inject:"
+      end
+
+      put_app_env(:inject, "false")
+      log = capture_log(fn -> Config.warn_ui() end)
+      assert [_once] = Regex.scan(~r/invalid inject:/, log)
+      assert log =~ ~s(invalid inject: "false", expected true or false. Using true.)
+    end
+  end
+
   describe "inspect_nodes/0" do
     test "is 500 when unset" do
       delete_app_env(:inspect_nodes)

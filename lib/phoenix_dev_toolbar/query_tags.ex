@@ -1,7 +1,8 @@
 defmodule PhoenixDevToolbar.QueryTags do
   @moduledoc false
   # The Ecto tab's filter tags (ADR 08): a query is tagged with its source table
-  # (or "no source"), "framework" when it is framework noise and "task" when a
+  # (or "no source"), "framework" when it is framework noise, "transaction" for
+  # begin, commit and rollback (instead of "no source") and "task" when a
   # Task.async child ran it. Keys are strings built from Store data, prefixed so
   # a table named "framework" never collides with the flag; never atoms.
 
@@ -10,16 +11,20 @@ defmodule PhoenixDevToolbar.QueryTags do
   @no_source "flag:no_source"
   @framework "flag:framework"
   @task "flag:task"
-  @flags [@no_source, @framework, @task]
+  @transaction "flag:transaction"
+  @flags [@no_source, @framework, @transaction, @task]
 
   @type tag :: String.t()
 
   @doc "The filter tags of a query event's data."
   @spec tags(map()) :: [tag()]
   def tags(%{} = data) do
+    transaction = QueryFrames.transaction(data)
+
     [
-      source_tag(data[:source]),
+      source_tag(data[:source], transaction),
       QueryFrames.noise(data) != nil and @framework,
+      transaction != nil and @transaction,
       data[:caller?] == true and @task
     ]
     |> Enum.filter(&is_binary/1)
@@ -66,8 +71,12 @@ defmodule PhoenixDevToolbar.QueryTags do
 
   defp label(@no_source), do: "no source"
   defp label(@framework), do: "framework"
+  defp label(@transaction), do: "transaction"
   defp label(@task), do: "task"
 
-  defp source_tag(source) when is_binary(source) and source != "", do: "source:" <> source
-  defp source_tag(_none), do: @no_source
+  defp source_tag(source, _transaction) when is_binary(source) and source != "",
+    do: "source:" <> source
+
+  defp source_tag(_none, nil), do: @no_source
+  defp source_tag(_none, _transaction), do: nil
 end

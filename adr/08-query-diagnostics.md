@@ -13,6 +13,12 @@ params needed to replay a query.
 
 ## Decision
 
+**Two sub-tabs**: Queries (the list, the default) and Transactions (ADR 20). A query
+row carries the `txn #n` of its transaction, a link to it, and the lock it asked
+for. The tags are folded one event at a time (`Panels.EctoTags`, the rules of
+`Transactions`, one entry per open transaction), so a row never re-folds the page;
+a reset or a filter change takes them from `Transactions.index/1` over the whole page.
+
 **N+1 detector** (`PhoenixDevToolbar.NPlusOne`, pure, folded event by event in the
 panel: in the Ecto summary for the badge and in the Ecto tab for the list).
 - A group is the same SQL from the same origin in one callback span of one session
@@ -64,6 +70,28 @@ an optional dependency (hosts without it are unaffected) used by the harness and
 `Code.ensure_loaded?/1`: one end to end test runs its real queries through the panel
 and `Report`.
 
+**Transaction control**. Ecto emits query telemetry for `begin`, `commit` and
+`rollback`: `sql` is that word, with no source (DBConnection logs its own action name,
+and a commit that could not commit as `rollback`). `QueryFrames.transaction/1` is
+`:begin`, `:commit` or `:rollback` when the whole statement is one of them (any case, a
+trailing `;`, and the longer forms such as `BEGIN IMMEDIATE` or `START TRANSACTION` an
+adapter or the host may run), nil otherwise, savepoints included, so a query that only
+contains the word is a query. Such a statement is not a query: the N+1 detector ignores
+it, and it is left out of the badge's count and time and of `Report`'s counts (ADR 13).
+The rows stay (queries, the export, whose full format carries `transaction` and `noise`, and
+the tab, dimmed with a `transaction` tag), and a failed
+one is still a failure: it marks the badge and counts in `queries.transactions.failed`.
+A hand-written statement with a comment around it is not recognised and counts as a query
+(`Repo.transaction` is not affected). It is never `framework` noise: only a `CheckRepoStatus` frame
+makes it noise, and then it is noise and not `transaction`, so it is counted once.
+
+Those statements also delimit the transactions read with their locks (ADR 20). For
+that, SQL cut at 8 KB keeps its last 200 bytes besides (`sql_tail`, on a UTF-8
+boundary): a `FOR UPDATE` clause comes last. The full export adds `txn` and `lock` to
+each query. So that two statements on one row can be told apart from two rows, an
+`UPDATE` or `DELETE` also keeps the values of its last 3 params (`where_params`, never
+output; bounds in ADR 20).
+
 **EXPLAIN** (`PhoenixDevToolbar.Explain`).
 - Capture, in `collect/3` (the host process): a query whose SQL starts with `SELECT`
   or `WITH` (after whitespace and comments) and is stored whole (8 KB, ADR 03) keeps
@@ -95,7 +123,8 @@ and `Report`.
 
 **Filter** (`PhoenixDevToolbar.QueryTags`, pure; the row under the export form).
 - One toggle chip per source table of the page (sorted, at most 50; the rest are counted
-  and stay shown), then `no source`, `framework` and `task`, each with its page count, plus
+  and stay shown), then `no source`, `framework`, `transaction` (a transaction statement has this tag
+  instead of `no source`) and `task`, each with its page count, plus
   `all` and `none`. Everything starts shown; a query is hidden when any of its tags is off.
   A counter shows `N of M shown`.
 - View only: the toolbar badge, the N+1 list, the export and the report API stay unfiltered.
@@ -147,7 +176,7 @@ and `Report`.
   `PDT_POSTGRES_URL` is set (always in CI, a `postgres:17` service), on Postgres
   (`DemoWeb.PostgresRepo`, tag `:postgres`, one schema per run): typed params, the plan
   lines, the query never run, the local timeout, errors leaving the connection usable.
-  `ecto_sqlite3` is a dev and test dependency, `postgrex` a test one. MyXQL is untested.
+  `ecto_sqlite3` and `postgrex` are dev and test dependencies. MyXQL is untested.
 
 ## Open limits
 
@@ -181,6 +210,10 @@ and `Report`.
     LiveView is in when it queries: a loop in it can be split across spans, and tasks
     finishing in the same gap can be merged;
   - a render's components run in their own spans.
+
+  Traced messages ([ADR 19](./19-message-tracing.md)) do not change the detector: it
+  still counts per span, so messages sharing a gap can add up to one group. `Report`
+  then lists each message with its own count in `ran_in` (ADR 13).
 
   The row tag says "in one callback (or between two callbacks)".
 - Queries run by Ecto's own tasks (parallel preloads) get a weak origin (an Enum

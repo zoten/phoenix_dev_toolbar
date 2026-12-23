@@ -6,10 +6,23 @@
 #
 # Every page exercises a toolbar panel. The SQLite database lives in
 # tmp/dev.sqlite3 and is recreated on every boot.
+#
+# SQLite has no row locks: the Locks page needs a Postgres, given as
+#
+#     PDT_POSTGRES_URL=postgres://user:pass@host:port/db mix dev
+#
+# Only its `pdt_demo` schema is used, dropped and created again on every boot.
 
 port = String.to_integer(System.get_env("PORT", "4000"))
 {:ok, ip} = "IP" |> System.get_env("127.0.0.1") |> String.to_charlist() |> :inet.parse_address()
 database = Path.expand("tmp/dev.sqlite3", __DIR__)
+postgres_url = System.get_env("PDT_POSTGRES_URL", "")
+
+postgres_repos =
+  case postgres_url do
+    "" -> []
+    _url -> [Demo.PostgresRepo]
+  end
 
 Application.put_env(:phoenix_dev_toolbar, Demo.Endpoint,
   url: [host: "localhost"],
@@ -24,7 +37,16 @@ Application.put_env(:phoenix_dev_toolbar, Demo.Endpoint,
 )
 
 Application.put_env(:phoenix_dev_toolbar, Demo.Repo, database: database, stacktrace: true)
-Application.put_env(:phoenix_dev_toolbar, :repos, [Demo.Repo])
+Application.put_env(:phoenix_dev_toolbar, :repos, [Demo.Repo | postgres_repos])
+
+Application.put_env(:phoenix_dev_toolbar, Demo.PostgresRepo,
+  url: postgres_url,
+  # The Locks page holds several connections at once.
+  pool_size: 6,
+  stacktrace: true,
+  after_connect: {Postgrex, :query!, ["SET search_path TO pdt_demo", []]}
+)
+
 # The repos Phoenix.Ecto.CheckRepoStatus checks (Demo.Endpoint).
 Application.put_env(:demo, :ecto_repos, [Demo.Repo])
 # The harness demonstrates process actions (opt-in, ADR 10).
@@ -47,6 +69,8 @@ Application.put_env(:phoenix_dev_toolbar, :label, fn conn -> conn.assigns[:demo_
 
 Application.put_env(:phoenix_dev_toolbar, :plugins, [
   :defaults,
+  # handle_info and handle_async timed (OTP 27+, ADR 19).
+  {PhoenixDevToolbar.Plugins.LiveView, trace_messages: true},
   {PdtExamples.Oban, queues: :all},
   Demo.FlakyPlugin,
   PhoenixDevToolbar.Plugins.Cluster,
@@ -59,6 +83,20 @@ Application.put_env(:phoenix_dev_toolbar, :plugins, [
 defmodule Demo.Repo do
   @moduledoc false
   use Ecto.Repo, otp_app: :phoenix_dev_toolbar, adapter: Ecto.Adapters.SQLite3
+end
+
+defmodule Demo.PostgresRepo do
+  @moduledoc false
+  use Ecto.Repo, otp_app: :phoenix_dev_toolbar, adapter: Ecto.Adapters.Postgres
+end
+
+defmodule Demo.Account do
+  @moduledoc false
+  use Ecto.Schema
+
+  schema "accounts" do
+    field(:balance, :integer)
+  end
 end
 
 defmodule Demo.Migration do
@@ -188,6 +226,7 @@ defmodule Demo.Layouts do
           <.link navigate="/jobs">Oban jobs</.link>
           <.link navigate="/plugins">Plugin errors</.link>
           <.link navigate="/memory">Memory</.link>
+          <.link navigate="/locks">Locks</.link>
           <a href="/plain">Dead page</a>
         </nav>
         {@inner_content}
@@ -315,15 +354,237 @@ defmodule Demo.MemoryLive do
   end
 end
 
+defmodule Demo.LocksLive do
+  @moduledoc false
+  # Transactions and locks (ADR 20): each button runs one situation the Ecto
+  # tab's Transactions view should make readable. Needs Postgres.
+  use Phoenix.LiveView
+
+  import Ecto.Query
+
+  alias Demo.Account
+  alias Demo.PostgresRepo, as: Repo
+
+  @advisory_key 4_242
+
+  def mount(_params, _session, socket) do
+    {:ok, assign(socket, ready?: Process.whereis(Repo) != nil, result: nil)}
+  end
+
+  def handle_event(scenario, _params, %{assigns: %{ready?: true}} = socket),
+    do: {:noreply, assign(socket, result: run(scenario))}
+
+  # Both accounts are locked before either changes, always in id order.
+  defp run("transfer") do
+    {:ok, _} =
+      Repo.transaction(fn ->
+        _from = lock!(1)
+        _to = lock!(2)
+        add!(1, -10)
+        add!(2, 10)
+      end)
+
+    "Transferred 10 from account 1 to account 2."
+  end
+
+  # The row stays locked while nothing talks to the database.
+  defp run("hold") do
+    {:ok, _} =
+      Repo.transaction(fn ->
+        lock!(1)
+        Process.sleep(300)
+        add!(1, 1)
+      end)
+
+    "Held account 1 for 300 ms with no SQL."
+  end
+
+  # A task holds the row: this click waits for it.
+  defp run("wait") do
+    holder = hold(1, 250)
+
+    {:ok, _} =
+      Repo.transaction(fn ->
+        lock!(1)
+        add!(1, 5)
+      end)
+
+    Task.await(holder)
+    "Waited for the task that held account 1."
+  end
+
+  # Two tasks take the two rows the other way round. Postgres kills one, which
+  # runs again.
+  defp run("deadlock") do
+    parent = self()
+
+    tasks =
+      for order <- [[1, 2], [2, 1]] do
+        Task.async(fn -> crossing(order, parent) end)
+      end
+
+    for _task <- tasks do
+      receive do
+        {:holds_first, _pid} -> :ok
+      end
+    end
+
+    Enum.each(tasks, &send(&1.pid, :go))
+    attempts = Task.await_many(tasks, 15_000)
+    "Deadlock: the victim was retried (#{Enum.sum(attempts)} transactions in all)."
+  end
+
+  defp run("skip_locked") do
+    holder = hold(1, 100)
+
+    {:ok, ids} =
+      Repo.transaction(fn ->
+        from(a in Account, order_by: a.id, limit: 1, lock: "FOR UPDATE SKIP LOCKED")
+        |> Repo.all()
+        |> Enum.map(& &1.id)
+      end)
+
+    Task.await(holder)
+    "Skipped the locked row and took account #{Enum.join(ids, ", ")}."
+  end
+
+  defp run("nowait") do
+    holder = hold(1, 100)
+
+    result =
+      try do
+        Repo.transaction(fn ->
+          Repo.one!(from(a in Account, where: a.id == ^1, lock: "FOR UPDATE NOWAIT"))
+        end)
+
+        "NOWAIT got the lock."
+      rescue
+        Postgrex.Error -> "NOWAIT failed at once: account 1 is locked."
+      end
+
+    Task.await(holder)
+    result
+  end
+
+  defp run("advisory") do
+    {:ok, _} =
+      Repo.transaction(fn ->
+        Repo.query!("SELECT pg_advisory_xact_lock($1)", [@advisory_key])
+        add!(2, 1)
+      end)
+
+    "Took a transaction advisory lock."
+  end
+
+  defp run("outside") do
+    _ = lock!(1)
+    "Locked account 1 outside a transaction: released at once."
+  end
+
+  defp lock!(id),
+    do: Repo.one!(from(a in Account, where: a.id == ^id, lock: "FOR UPDATE"))
+
+  defp add!(id, amount),
+    do: Repo.update_all(from(a in Account, where: a.id == ^id), inc: [balance: amount])
+
+  # A task holding account `id` for `ms`; returns once it has the lock.
+  defp hold(id, ms) do
+    parent = self()
+
+    task =
+      Task.async(fn ->
+        Repo.transaction(fn ->
+          lock!(id)
+          send(parent, {:holding, self()})
+          Process.sleep(ms)
+          add!(id, 1)
+        end)
+      end)
+
+    pid = task.pid
+
+    receive do
+      {:holding, ^pid} -> task
+    end
+  end
+
+  # Returns the number of attempts. The victim runs again through the same code,
+  # so the toolbar can tell the retry from a new transaction.
+  defp crossing([first, second] = order, parent) do
+    {:ok, _} =
+      Repo.transaction(fn ->
+        lock!(first)
+        meet(parent)
+        lock!(second)
+        add!(first, -1)
+        add!(second, 1)
+      end)
+
+    1
+  rescue
+    Postgrex.Error -> 1 + crossing(order, nil)
+  end
+
+  # The first time only: both hold their first row before asking for the second.
+  defp meet(nil), do: :ok
+
+  defp meet(parent) do
+    send(parent, {:holds_first, self()})
+
+    receive do
+      :go -> :ok
+    end
+  end
+
+  def render(assigns) do
+    ~H"""
+    <h1>Locks</h1>
+    <%= if @ready? do %>
+      <p>Open the toolbar's Ecto tab, then Transactions.</p>
+      <button id="transfer" phx-click="transfer">Transfer (lock two accounts)</button>
+      <button id="hold" phx-click="hold">Hold a lock 300 ms with no SQL</button>
+      <button id="wait" phx-click="wait">Wait for another transaction</button>
+      <button id="deadlock" phx-click="deadlock">Deadlock two tasks</button>
+      <button id="skip-locked" phx-click="skip_locked">SKIP LOCKED</button>
+      <button id="nowait" phx-click="nowait">NOWAIT failure</button>
+      <button id="advisory" phx-click="advisory">Advisory lock</button>
+      <button id="outside" phx-click="outside">FOR UPDATE outside a transaction</button>
+      <p id="result">{@result}</p>
+    <% else %>
+      <p id="no-postgres">
+        SQLite has no row locks. Restart with a Postgres: <code>PDT_POSTGRES_URL=postgres://user:pass@localhost:5432/db mix dev</code>.
+        Only its <code>pdt_demo</code> schema is used, recreated on every boot.
+      </p>
+    <% end %>
+    """
+  end
+end
+
 defmodule Demo.CounterLive do
   @moduledoc false
   use Phoenix.LiveView
 
+  import Ecto.Query
+
   alias Demo.Click
   alias Demo.Repo
 
-  def mount(_params, _session, socket),
-    do: {:ok, assign(socket, clicks: Repo.aggregate(Click, :count))}
+  def mount(_params, _session, socket) do
+    if connected?(socket), do: Phoenix.PubSub.subscribe(Demo.PubSub, topic(socket))
+    {:ok, assign(socket, clicks: Repo.aggregate(Click, :count), recent: [])}
+  end
+
+  # One click whose queries run in the callback, in a task, in handle_info and
+  # in handle_async: what the MCP tool page_interaction counts.
+  def handle_event("interaction", _params, socket) do
+    socket = record(socket, "interaction")
+    Phoenix.PubSub.broadcast(Demo.PubSub, topic(socket), :reload)
+
+    {:noreply,
+     start_async(socket, :recent, fn ->
+       Repo.all(from(c in Click, order_by: [desc: c.id], limit: 3, select: c.label))
+     end)}
+  end
 
   def handle_event("click", _params, socket), do: {:noreply, record(socket, "fast")}
 
@@ -361,6 +622,17 @@ defmodule Demo.CounterLive do
     {:noreply, socket}
   end
 
+  def handle_info(:reload, socket),
+    do: {:noreply, assign(socket, clicks: Repo.aggregate(Click, :count))}
+
+  def handle_async(:recent, {:ok, recent}, socket) do
+    count = Repo.aggregate(Click, :count)
+    {:noreply, assign(socket, recent: recent, clicks: count)}
+  end
+
+  # One topic per tab's LiveView: another tab's click is not reloaded here.
+  defp topic(socket), do: "counter:" <> socket.id
+
   defp record(socket, label) do
     Repo.insert!(%Click{label: label})
     assign(socket, clicks: Repo.aggregate(Click, :count))
@@ -372,10 +644,12 @@ defmodule Demo.CounterLive do
     <p>Each click runs queries inside <code>handle_event/3</code>: they show up live.</p>
     <button id="click" phx-click="click">Click</button>
     <button id="slow" phx-click="slow">Slow handler (400 ms)</button>
+    <button id="interaction" phx-click="interaction">Click with task and broadcast</button>
     <button id="fail" phx-click="fail">Failing query</button>
     <button id="checkout" phx-click="checkout" phx-value-fail="false">Checkout span</button>
     <button id="checkout-fail" phx-click="checkout" phx-value-fail="true">Failing checkout</button>
     <p>{@clicks} clicks so far.</p>
+    <p :if={@recent != []}>Latest: {Enum.join(@recent, ", ")}</p>
     """
   end
 end
@@ -693,6 +967,7 @@ defmodule Demo.Router do
       live "/jobs", Demo.JobsLive
       live "/plugins", Demo.PluginsLive
       live "/memory", Demo.MemoryLive
+      live "/locks", Demo.LocksLive
     end
 
     get "/plain", Demo.PlainPage, []
@@ -746,6 +1021,19 @@ Ecto.Migrator.run(Demo.Repo, [{1, Demo.Migration}, {2, Demo.ObanMigration}], :up
 )
 
 Demo.Seeds.run()
+
+# The Locks page's Postgres, its schema new on every boot.
+for repo <- postgres_repos do
+  {:ok, _} = repo.start_link()
+
+  for sql <- [
+        "DROP SCHEMA IF EXISTS pdt_demo CASCADE",
+        "CREATE SCHEMA pdt_demo",
+        "CREATE TABLE accounts (id bigserial PRIMARY KEY, balance integer NOT NULL)",
+        "INSERT INTO accounts (id, balance) VALUES (1, 100), (2, 100), (3, 100)"
+      ],
+      do: repo.query!(sql)
+end
 
 {:ok, _} =
   Oban.start_link(

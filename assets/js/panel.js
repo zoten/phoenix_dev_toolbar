@@ -12,6 +12,8 @@ import {createExportCopy} from "./export_copy.mjs"
 import {countWrapped} from "./summary.mjs"
 import {THEMES, parseLayout} from "./layout.mjs"
 import {label, parseShortcut, triggered} from "./shortcut.mjs"
+import {reveal} from "./reveal.mjs"
+import {rove} from "./rove.mjs"
 
 const {Socket} = window.Phoenix
 const {LiveSocket} = window.LiveView
@@ -247,6 +249,8 @@ window.addEventListener("message", (event) => {
 
 document.addEventListener("visibilitychange", pushVisibility)
 
+rove(document)
+
 // Opened in a browser tab of its own (ADR 14), not in the loader's iframe: no
 // loader sends pdt:state, so the panel is open at the bottom dock, and CSS
 // hides the controls that would talk to a loader (pdt-standalone).
@@ -290,6 +294,8 @@ const PdtPanel = {
       const node = tree && tree.querySelector("[aria-current='true']")
       if (node && node.scrollIntoView) node.scrollIntoView({block: "nearest"})
     })
+    // A link between a query and its transaction (ADR 20).
+    this.handleEvent("pdt:reveal", ({id}) => reveal(document, id))
   },
   disconnected() {
     say("Toolbar disconnected: what it shows is frozen until it reconnects")

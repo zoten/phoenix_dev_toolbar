@@ -108,6 +108,24 @@ defmodule PhoenixDevToolbar.ReportPageTest do
     assert String.ends_with?(markdown, "sid `#{sid}`, panel: #{url}\n")
   end
 
+  test "six one-query transactions in one callback are one N+1, of the query" do
+    {host, sid} = visit("/demo")
+    sql = "SELECT name FROM users WHERE id = ?"
+
+    render_hook(host, "transactions", %{"sql" => sql, "count" => 6})
+
+    assert sid |> Report.queries() |> Enum.map(& &1.sql) |> Enum.take(3) ==
+             ["begin", sql, "commit"]
+
+    summary = Report.summary(sid)
+    assert %{count: 6, transactions: %{count: 12}} = summary.queries
+    assert [%{sql: ^sql, count: 6}] = summary.n_plus_one
+
+    panel = open_panel(sid)
+    assert panel |> element("#pdt-badge-ecto-queries") |> render() =~ "6 queries"
+    assert panel |> element("#pdt-badge-ecto-n-plus-one") |> render() =~ "N+1 ×1"
+  end
+
   describe "a host endpoint with Phoenix.Ecto.CheckRepoStatus" do
     setup do
       Application.put_env(:pdt_check_repo_status, :ecto_repos, [DemoWeb.SQLiteRepo])

@@ -28,6 +28,14 @@ interfere with the host's LiveSocket, DOM patching or CSP.
   also records a `:response` event (status, content type, `injected?`, total duration),
   then drops the connection process from the `$callers` index while keeping its mark
   for the `router_dispatch :stop` event. Any failure (error, throw or exit) is logged and leaves the response untouched.
+- **Capture without the bar**: `config :phoenix_dev_toolbar, inject: false` leaves every
+  response body as the app sent it (`etag` and `content-length` too), for screenshots and browser
+  tests. Only exactly `false` turns it off: any other value injects, a non boolean with one
+  boot warning. It is app wide: there is no per request switch. Everything else is unchanged:
+  tracking, the `:response` event (`injected?: false`), the panel, the assets and MCP, and a
+  dead render, its connected mount and its events still read as one page. What needs the
+  script in the page is lost: the client side `phx:` event log, the element inspector and the
+  page's sid in its HTML (`list_pages` returns it). `enabled: false` removes capture too.
 - **Assets**: the plug serves a whitelist under `<path>/assets/` and halts; anything
   else, or a missing file, is a 404. Ours (`loader.js`, `panel.js`, `panel.css`) come from
   our `priv/static`; `phoenix.js` and `live_view.js` are the host's own installed

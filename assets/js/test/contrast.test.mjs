@@ -24,8 +24,10 @@ const DARK = tokens(rootBlock, "dark")
 
 const HEADER_PAIRS = ["--pdt-header-fg", "--pdt-header-warn", "--pdt-header-error", "--pdt-accent"]
 const HEADER_UI = ["--pdt-header-ok"]
-const TEXT = ["--pdt-muted", "--pdt-accent-text", "--pdt-ok", "--pdt-warn", "--pdt-error", "--pdt-code"]
+const TEXT = ["--pdt-txn-lock", "--pdt-muted", "--pdt-accent-text", "--pdt-ok", "--pdt-warn", "--pdt-error", "--pdt-code"]
 const SURFACES = ["--pdt-bg", "--pdt-bg-alt", "--pdt-error-bg"]
+// Graphics (the transaction waterfall, ADR 20) need 3:1.
+const MARKS = ["--pdt-txn-sql", "--pdt-txn-lock"]
 
 function pairs() {
   const list = []
@@ -39,7 +41,7 @@ function pairs() {
 // Every checked token declared in a block must be #rrggbb or light-dark(#rrggbb, #rrggbb),
 // or the contrast math would skip it.
 function formatFailures(block) {
-  const checked = new Set([...TEXT, ...SURFACES, ...HEADER_PAIRS, ...HEADER_UI, "--pdt-header", "--pdt-error-fill"])
+  const checked = new Set([...TEXT, ...MARKS, ...SURFACES, ...HEADER_PAIRS, ...HEADER_UI, "--pdt-header", "--pdt-error-fill"])
   const ok = new RegExp(`^(${HEX}|light-dark\\(\\s*${HEX}\\s*,\\s*${HEX}\\s*\\))$`)
   const bad = []
   for (const [, name, value] of block.matchAll(/(--pdt-[a-z-]+):\s*([^;]+);/g))
@@ -66,7 +68,7 @@ test("checked tokens are declared as #rrggbb or light-dark() of two in :root", (
 })
 
 test("every checked token resolves in both modes", () => {
-  const checked = [...TEXT, ...SURFACES, ...HEADER_PAIRS, ...HEADER_UI, "--pdt-header", "--pdt-error-fill"]
+  const checked = [...TEXT, ...MARKS, ...SURFACES, ...HEADER_PAIRS, ...HEADER_UI, "--pdt-header", "--pdt-error-fill"]
   const missing = []
   for (const [mode, t] of [["light", LIGHT], ["dark", DARK]])
     for (const name of checked) if (!t[name]) missing.push(`${name} missing in ${mode}`)
@@ -124,6 +126,16 @@ for (const [mode, t] of [["light", LIGHT], ["dark", DARK]]) {
       const r = ratio(fgColor, bgColor)
       if (r < 4.5) failures.push(`${fg} ${fgColor} on ${bg} ${bgColor}: ${r.toFixed(2)}`)
     }
+    assert.deepEqual(failures, [])
+  })
+
+  test(`${mode} mode: chart marks reach 3:1`, () => {
+    const failures = []
+    for (const fg of MARKS)
+      for (const bg of SURFACES) {
+        const r = ratio(t[fg] ?? t[bg], t[bg])
+        if (r < 3) failures.push(`${fg} on ${bg}: ${r.toFixed(2)}`)
+      }
     assert.deepEqual(failures, [])
   })
 

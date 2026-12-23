@@ -29,6 +29,8 @@ defmodule DemoWeb.Router do
       live "/demo/boom", DemoWeb.BoomLive
       live "/demo/nested", DemoWeb.NestedLive
       live "/demo/loaders", DemoWeb.LoaderLive
+      live "/demo/interaction", DemoWeb.InteractionLive
+      live "/demo/messages", DemoWeb.MessageLive
     end
   end
 end

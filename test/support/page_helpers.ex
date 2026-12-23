@@ -180,6 +180,30 @@ defmodule PhoenixDevToolbar.PageHelpers do
   @spec panel_seen(struct()) :: %{String.t() => MapSet.t(non_neg_integer())}
   def panel_seen(view), do: :sys.get_state(view.pid).socket.assigns.seen
 
+  @doc "What the message tracer (ADR 19) traced of `pid` so far is stored."
+  @spec delivered(pid()) :: :ok
+  def delivered(pid) do
+    case :sys.get_state(PhoenixDevToolbar.MessageTracer).session do
+      nil ->
+        :ok
+
+      session ->
+        ref = trace_mod().delivered(session, pid)
+
+        receive do
+          {:trace_delivered, ^pid, ^ref} -> :ok
+        after
+          1_000 -> raise "no trace_delivered for #{inspect(pid)}"
+        end
+
+        _ = :sys.get_state(PhoenixDevToolbar.MessageTracer)
+        :ok
+    end
+  end
+
+  # A function call: OTP 26 has no :trace module, and must compile cleanly.
+  defp trace_mod, do: :trace
+
   @doc "Milliseconds as native time units (event timestamps)."
   @spec ms(integer()) :: integer()
   def ms(n), do: System.convert_time_unit(n, :millisecond, :native)

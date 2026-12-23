@@ -44,3 +44,10 @@ test("physical margin, padding, border, text-align and offsets need a `physical:
   }
   assert.deepEqual(offenders, [])
 })
+
+// Absolute children (.pdt-sr-only) of a scrolled list would otherwise grow the
+// document, and scrollIntoView would scroll the toolbar's header away.
+test("the scrolling section contains its absolute children", () => {
+  const [, body] = CSS.match(/(?:^|})\s*\.pdt-section\s*\{([^}]*)\}/)
+  assert.match(body, /position:\s*relative/)
+})

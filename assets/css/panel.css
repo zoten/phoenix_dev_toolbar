@@ -25,6 +25,9 @@
   --pdt-header-error: #ff8a8a;
   --pdt-error-bg: light-dark(#fdf1f1, #2a1a1d);
   --pdt-code: light-dark(#334155, #c9d3e3);
+  /* Marks of the transaction waterfall (ADR 20): 3:1 on the panel. */
+  --pdt-txn-sql: light-dark(#2f6db3, #6ea8e0);
+  --pdt-txn-lock: light-dark(#7c3fb8, #b98ce8);
   --pdt-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
   --pdt-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   color-scheme: light dark;
@@ -343,7 +346,8 @@ input:focus-visible, textarea:focus-visible { outline-offset: 0; }
 
 .pdt-empty { margin: 16px; color: var(--pdt-muted); }
 
-.pdt-section { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+/* Positioned: the absolute .pdt-sr-only inside scroll with it, instead of growing the document. */
+.pdt-section { position: relative; flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 /* Dark only: light keeps the browser's own scrollbar, which light-dark() cannot express (no `auto`). */
 :root[data-theme="dark"] .pdt-section { scrollbar-color: color-mix(in srgb, var(--pdt-muted) 45%, var(--pdt-bg)) transparent; }
 @media (prefers-color-scheme: dark) {
@@ -607,6 +611,123 @@ input:focus-visible, textarea:focus-visible { outline-offset: 0; }
 .pdt-inspected code { font: 0.71875rem var(--pdt-mono); color: var(--pdt-code); }
 .pdt-inspected .pdt-link, .pdt-inspected .pdt-link code { color: var(--pdt-accent-text); }
 .pdt-tag--client { color: var(--pdt-accent-text); border-color: color-mix(in srgb, var(--pdt-accent) 40%, transparent); }
+
+/* Ecto tab: transactions and their locks on a time axis (ADR 08, ADR 20).
+   A .pdt-line is a label and a track; positions are percent of the axis, --l
+   (start) and --w (width). The bars are decoration: the words beside them say
+   the same. */
+
+.pdt-subtab__warn { margin-inline-start: 4px; padding: 0 5px; border: 1px solid var(--pdt-warn); border-radius: 8px; color: var(--pdt-warn); font-weight: 700; }
+.pdt-target { outline: 2px solid var(--pdt-accent); outline-offset: -2px; }
+.pdt-row.pdt-target { content-visibility: visible; }
+.pdt-tag--lock { color: var(--pdt-txn-lock); border-color: color-mix(in srgb, var(--pdt-txn-lock) 45%, transparent); }
+.pdt-filter__chip--choice[aria-pressed="false"] { text-decoration: none; }
+.pdt-filter__chip--choice[aria-pressed="true"] { font-weight: 600; border-color: var(--pdt-muted); }
+.pdt-txn__note { margin: 0; padding: 4px 12px; }
+.pdt-txn__findings, .pdt-txn__cards { list-style: none; margin: 0; padding: 0; }
+
+.pdt-finding { padding: 8px 12px; border-block-end: 1px solid var(--pdt-border); box-shadow: inset 3px 0 0 var(--pdt-warn); }
+.pdt-finding--error { background: var(--pdt-error-bg); box-shadow: inset 3px 0 0 var(--pdt-error); }
+.pdt-finding p { margin: 0 0 4px; }
+.pdt-finding__head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pdt-finding__head strong { font-size: 0.8125rem; color: var(--pdt-warn); }
+.pdt-finding--error .pdt-finding__head strong { color: var(--pdt-error); }
+.pdt-finding__text { max-inline-size: 110ch; overflow-wrap: anywhere; }
+.pdt-finding__links { display: flex; flex-wrap: wrap; gap: 6px; }
+.pdt-finding__sides { margin: 0; padding-inline-start: 16px; }
+.pdt-finding__sides code { overflow-wrap: anywhere; }
+
+.pdt-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0; padding: 6px 12px; border-block-end: 1px solid var(--pdt-border); color: var(--pdt-muted); font-size: 0.6875rem; }
+.pdt-legend > span { display: inline-flex; align-items: center; gap: 4px; }
+.pdt-key { display: inline-block; inline-size: 18px; block-size: 9px; }
+
+.pdt-card { padding: 8px 12px 10px; border-block-end: 1px solid var(--pdt-border); }
+.pdt-card--error { background: var(--pdt-error-bg); box-shadow: inset 3px 0 0 var(--pdt-error); }
+.pdt-card--open { box-shadow: inset 3px 0 0 var(--pdt-warn); }
+.pdt-card p { margin: 0; }
+.pdt-card__head, .pdt-card__place { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+.pdt-card__head strong { font: 700 0.8125rem var(--pdt-mono); }
+.pdt-card__outcome { font-weight: 600; }
+.pdt-card--error .pdt-card__outcome { color: var(--pdt-error); }
+.pdt-card--open .pdt-card__outcome { color: var(--pdt-warn); }
+.pdt-card__held { font: 600 0.75rem var(--pdt-mono); }
+.pdt-card .pdt-txn__note { padding: 4px 0 0; }
+
+.pdt-chart { --line-label: minmax(0, 20rem); margin-block-start: 6px; }
+.pdt-line { display: grid; grid-template-columns: var(--line-label) minmax(0, 1fr); align-items: center; gap: 0 10px; inline-size: 100%; margin: 0; }
+.pdt-line__label { display: block; min-inline-size: 0; }
+.pdt-track { position: relative; display: block; block-size: 16px; min-inline-size: 0; border-inline: 1px solid var(--pdt-border); }
+.pdt-track--text { block-size: 1.4em; border: 0; font-size: 0.6875rem; }
+
+.pdt-axis .pdt-track { block-size: 1.5em; border-block-end: 1px solid var(--pdt-muted); }
+.pdt-tick { position: absolute; inset-inline-start: calc(var(--l) * 1%); inset-block-end: 0; padding-inline-start: 3px; border-inline-start: 1px solid var(--pdt-muted); color: var(--pdt-muted); font: 0.65625rem var(--pdt-mono); white-space: nowrap; }
+.pdt-tick--end { translate: -100% 0; padding-inline: 0 3px; border-inline-start: 0; border-inline-end: 1px solid var(--pdt-muted); }
+
+/* A bar is at least 3px wide, also at the very end of the axis. */
+.pdt-bar { position: absolute; box-sizing: border-box; inset-block: 3px; inset-inline-start: min(calc(var(--l) * 1%), calc(100% - 3px)); inline-size: calc(var(--w) * 1%); min-inline-size: 3px; margin: 0; padding: 0; border: 0; border-radius: 2px; }
+.pdt-bar--sql { background: var(--pdt-txn-sql); }
+button.pdt-bar { inset-block: 1px; cursor: pointer; border-inline-end: 1px solid var(--pdt-bg); }
+button.pdt-bar:hover, button.pdt-bar:focus-visible { outline: 2px solid var(--pdt-accent); z-index: 1; }
+.pdt-bar--control { background: color-mix(in srgb, var(--pdt-txn-sql) 55%, var(--pdt-bg)); border: 1px solid var(--pdt-txn-sql); }
+.pdt-bar--asking { border: 1px solid var(--pdt-txn-lock); background: repeating-linear-gradient(135deg, var(--pdt-txn-lock) 0 2px, transparent 2px 6px); }
+.pdt-bar--held { background: var(--pdt-txn-lock); }
+.pdt-bar--implied { background: color-mix(in srgb, var(--pdt-txn-lock) 28%, var(--pdt-bg)); border: 1px solid var(--pdt-txn-lock); }
+.pdt-bar--none { background: transparent; border: 1px dashed var(--pdt-txn-lock); }
+.pdt-bar--failed { border-color: var(--pdt-error); background: repeating-linear-gradient(135deg, var(--pdt-error) 0 2px, transparent 2px 5px); }
+button.pdt-bar--failed { background: var(--pdt-error); }
+.pdt-bar--life { inset-block: 7px; background: var(--pdt-border); }
+.pdt-arrow { position: absolute; inset-block: 2px; inset-inline-end: -2px; border-block: 6px solid transparent; border-inline-start: 8px solid var(--pdt-txn-lock); }
+.pdt-ragged { position: absolute; inset-block: 0; inset-inline-end: -1px; inline-size: 6px; background: repeating-linear-gradient(45deg, var(--pdt-warn) 0 2px, transparent 2px 4px); }
+
+.pdt-gap { position: absolute; inset-block-start: 0; inset-inline-start: calc(var(--l) * 1%); inline-size: calc(var(--w) * 1%); block-size: 100%; }
+.pdt-gap::before { content: ""; position: absolute; inset-inline: 0; inset-block-start: 0; block-size: 4px; border: 1px solid var(--pdt-warn); border-block-start: 0; }
+/* Centred under its gap, kept inside the track. */
+.pdt-gap__text { position: absolute; inset-block-start: 3px; inset-inline-start: 50%; translate: -50% 0; color: var(--pdt-warn); font-weight: 600; white-space: nowrap; }
+
+.pdt-lane { padding: 2px 0; border: 0; border-block-start: 1px solid var(--pdt-border); background: none; color: inherit; font: inherit; text-align: start; cursor: pointer; }
+.pdt-lane:hover { background: color-mix(in srgb, var(--pdt-txn-lock) 10%, transparent); }
+.pdt-lane--named .pdt-line__label { padding-inline-start: 5px; box-shadow: inset 3px 0 0 var(--pdt-warn); }
+.pdt-lane__what, .pdt-lane__state { display: flex; align-items: center; gap: 2px 6px; min-inline-size: 0; }
+.pdt-lane__state { flex-wrap: wrap; color: var(--pdt-muted); font-size: 0.6875rem; }
+.pdt-lane__order { flex: none; inline-size: 1.4em; border: 1px solid currentColor; border-radius: 50%; text-align: center; font: 700 0.65625rem/1.3em var(--pdt-mono); }
+.pdt-lane__letter { flex: none; padding: 0 4px; border-radius: 2px; background: var(--pdt-fg); color: var(--pdt-bg); font: 700 0.65625rem var(--pdt-mono); }
+.pdt-lane__mode { flex: none; font: 700 0.6875rem var(--pdt-mono); color: var(--pdt-txn-lock); }
+.pdt-lane__mode--implied { font-weight: 400; }
+.pdt-lane__on { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 0.6875rem var(--pdt-mono); }
+.pdt-mark--warn { color: var(--pdt-warn); border-color: var(--pdt-warn); font-weight: 600; }
+.pdt-mark--error { color: var(--pdt-error); border-color: var(--pdt-error); font-weight: 600; }
+
+.pdt-figure { margin-block-start: 6px; padding: 6px 8px; border: 1px solid var(--pdt-border); border-radius: 4px; background: var(--pdt-bg); }
+.pdt-figure__side + .pdt-figure__side { margin-block-start: 6px; }
+.pdt-figure__name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+.pdt-figure__place { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pdt-release { position: absolute; inset-block: -3px; inset-inline-start: min(calc(var(--l) * 1%), calc(100% - 2px)); border-inline-start: 2px dashed var(--pdt-fg); }
+.pdt-release__text { position: absolute; inset-inline-start: calc(var(--l) * 1%); translate: -100% 0; padding-inline-end: 3px; white-space: nowrap; }
+
+/* Side docks and narrow windows: the label gets its own row above the track. */
+@media (max-width: 620px) {
+  .pdt-line { grid-template-columns: minmax(0, 1fr); }
+  .pdt-axis .pdt-line__label, .pdt-line__label:empty { display: none; }
+  .pdt-sql-lane .pdt-line__label { font-size: 0.6875rem; color: var(--pdt-muted); }
+}
+
+/* Forced colors repaint backgrounds: the bars keep theirs, as borders. */
+@media (forced-colors: active) {
+  .pdt-bar, .pdt-arrow, .pdt-ragged, .pdt-release, .pdt-tick, .pdt-lane__letter { forced-color-adjust: none; }
+  .pdt-bar--sql, .pdt-bar--held { background: CanvasText; border: 1px solid CanvasText; }
+  .pdt-bar--implied { background: Canvas; border: 2px solid CanvasText; }
+  .pdt-bar--asking, .pdt-bar--none { background: Canvas; border: 2px dashed CanvasText; }
+  .pdt-bar--failed { background: Canvas; border: 2px dotted CanvasText; }
+  .pdt-bar--life { background: Canvas; border-block-start: 1px solid CanvasText; }
+  .pdt-arrow { border-inline-start-color: CanvasText; }
+  .pdt-ragged { background: repeating-linear-gradient(45deg, CanvasText 0 2px, Canvas 2px 4px); }
+  .pdt-release { border-color: CanvasText; }
+  .pdt-tick { color: CanvasText; }
+  .pdt-lane__letter { background: CanvasText; color: Canvas; }
+  .pdt-lane--named .pdt-line__label { border-inline-start: 3px solid Highlight; }
+  .pdt-finding, .pdt-card--error, .pdt-card--open { border-inline-start: 3px solid Highlight; }
+  .pdt-target { outline: 2px solid Highlight; }
+}
 
 /* Process tab (ADR 09) */
 

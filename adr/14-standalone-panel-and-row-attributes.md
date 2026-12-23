@@ -52,10 +52,14 @@ true, missing values are omitted.
 | `#pdt-panel` | `data-pdt-root` (root sid), `data-pdt-sids` (the page's sids, comma separated) |
 | tab section | `data-pdt-tab` (plugin id); every tab is in the DOM, hidden ones too |
 | every event row | `data-pdt-row`, `data-pdt-sid`, `data-pdt-seq`, `data-pdt-duration-us` |
-| `query` | `data-pdt-source`, `data-pdt-error`, `data-pdt-n-plus-one` |
+| `query` | `data-pdt-source`, `data-pdt-error`, `data-pdt-n-plus-one`, `data-pdt-transaction` (`begin`, `commit` or `rollback`), `data-pdt-noise` (why it is framework noise); the query count leaves out rows with either of these two. `data-pdt-txn` (its transaction), `data-pdt-lock` (the mode it asked for), `data-pdt-target` (a link brought you to it) |
+| `transaction` (ADR 20, no sid, seq, duration) | `data-pdt-txn` (the seq of its `begin`), `data-pdt-outcome` (`commit`, `rollback`, `open`, `lost`), `data-pdt-held-us`, `data-pdt-idle-us`, `data-pdt-locks` (how many) |
+| `lock` (a lane of a transaction card) | `data-pdt-mode`, `data-pdt-table`, `data-pdt-requested-us` (from the end of `begin`), `data-pdt-held-us`, `data-pdt-result` |
+| `lock-finding` | `data-pdt-kind`, `data-pdt-certain` (`true` or `false`, always written) |
 | `n-plus-one` (no sid, seq, duration) | `data-pdt-count`, `data-pdt-callbacks` |
 | `callback` | `data-pdt-callback` (`mount`, `handle_event`, ...), `data-pdt-event`, `data-pdt-error` |
 | `render` | `data-pdt-error` |
+| `message` (a traced `handle_info` or `handle_async`, ADR 19) | `data-pdt-callback` (`handle_info`, `handle_async`), `data-pdt-message` (the tag), `data-pdt-queries`, `data-pdt-error` (it crashed), `data-pdt-skipped` (messages not recorded before it, only above 0) |
 | `client` | `data-pdt-event` (the `phx:*` type) |
 | `request` | `data-pdt-kind` (`response`, `dispatch`, `exception`), `data-pdt-method`, `data-pdt-status`, `data-pdt-error` |
 | `telemetry` (ADR 18) | `data-pdt-kind` (`span`, `exception`, `point`), `data-pdt-name` (dotted), `data-pdt-error` |

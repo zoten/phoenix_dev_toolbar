@@ -5,7 +5,7 @@ How to write and maintain ADRs: see the ADR rules in [AGENTS.md](../AGENTS.md) a
 [TEMPLATE.md](./TEMPLATE.md). Status and area come from each ADR's header: keep
 this table in sync when you add an ADR or change its status.
 
-Next free number: **19**.
+Next free number: **20**.
 
 ## Product
 
@@ -59,6 +59,8 @@ Next free number: **19**.
 | 05 | [Plugin Behaviour](./05-plugin-behaviour.md) | Implemented (2026-11-05) |
 | 12 | [Cluster and Eval Plugins](./12-cluster-and-eval-plugins.md) | Implemented (2026-11-09) |
 | 18 | [Telemetry Plugin](./18-telemetry-plugin.md) | Implemented (2026-12-03) |
+| 19 | [Message Tracing](./19-message-tracing.md) | Implemented (2026-12-23) |
+| 20 | [Transactions and Locks](./20-transactions-and-locks.md) | Implemented (2026-12-23) |
 
 ## Testing
 

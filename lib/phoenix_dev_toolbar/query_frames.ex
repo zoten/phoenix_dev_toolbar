@@ -8,6 +8,8 @@ defmodule PhoenixDevToolbar.QueryFrames do
   #   * `noise/1`: framework queries that run on every dev request
   #     (`Phoenix.Ecto.CheckRepoStatus` and its `schema_migrations` checks),
   #     tagged so the counts leave them out.
+  #   * `transaction/1`: `begin`, `commit` and `rollback`, which Ecto reports as
+  #     queries: transaction control, left out of the counts and never noise.
   #
   # Frames are strings like `lib/app/x.ex:12: App.X.fun/2` or
   # `anonymous fn/1 in AppWeb.PageLive.mount/3`: no atom is ever created.
@@ -18,6 +20,9 @@ defmodule PhoenixDevToolbar.QueryFrames do
   @framework ~w(Phoenix Plug Bandit ThousandIsland Ecto DBConnection Postgrex Exqlite MyXQL
                 Task Enum Stream Kernel)
   @noise_frame "Phoenix.Ecto.CheckRepoStatus"
+
+  @typedoc "A transaction control statement."
+  @type transaction :: :begin | :commit | :rollback
 
   @typedoc "A module pattern: a `Regex` matched against the module name, or a module name prefix."
   @type pattern :: Regex.t() | String.t()
@@ -39,9 +44,24 @@ defmodule PhoenixDevToolbar.QueryFrames do
   def caller(_frames, _patterns), do: nil
 
   @doc """
+  `:begin`, `:commit` or `:rollback` when the query is that statement and
+  nothing else (any case, a trailing `;` allowed), nil otherwise: savepoints
+  and statements with a comment included. Nil too for a `Phoenix.Ecto.CheckRepoStatus` one, which is
+  `noise/1`: a query is never both.
+  """
+  @spec transaction(map()) :: transaction() | nil
+  def transaction(%{} = data) do
+    case statement(data[:sql]) do
+      nil -> nil
+      kind -> unless_check_repo_status(kind, data)
+    end
+  end
+
+  @doc """
   `"check_repo_status"` for `Phoenix.Ecto.CheckRepoStatus` queries (a frame of
   it, or SQL on `schema_migrations`), `"framework"` for a stacktrace with no
   frame outside the framework, nil otherwise (no stacktrace: unknown, not noise).
+  A `transaction/1` statement is never `"framework"` noise.
   """
   @spec noise(map()) :: String.t() | nil
   def noise(%{} = data) do
@@ -49,8 +69,42 @@ defmodule PhoenixDevToolbar.QueryFrames do
 
     cond do
       check_repo_status?(data[:sql], frames) -> "check_repo_status"
+      statement(data[:sql]) != nil -> nil
       frames != [] and Enum.all?(frames, &framework_frame?/1) -> "framework"
       true -> nil
+    end
+  end
+
+  # A whole statement, anchored on both ends so a long query fails on its first
+  # word. Ecto logs the bare word; the longer forms are what an adapter or the
+  # host may run itself.
+  defp statement(sql) when is_binary(sql) do
+    cond do
+      Regex.match?(~r/\A\s*commit(\s+(transaction|work))?\s*(;\s*)?\z/i, sql) -> :commit
+      Regex.match?(~r/\A\s*rollback(\s+(transaction|work))?\s*(;\s*)?\z/i, sql) -> :rollback
+      begin?(sql) -> :begin
+      true -> nil
+    end
+  end
+
+  defp statement(_sql), do: nil
+
+  defp begin?(sql) do
+    Regex.match?(
+      ~r/\A\s*
+         (begin(\s+(deferred|immediate|exclusive))?(\s+(transaction|work))?
+          |start\s+transaction)
+         (\s*,?\s+(isolation\s+level\s+(serializable|repeatable\s+read|read\s+(un)?committed)
+              |read\s+(only|write)))*
+         \s*(;\s*)?\z/ix,
+      sql
+    )
+  end
+
+  defp unless_check_repo_status(kind, data) do
+    case check_repo_status?(data[:sql], List.wrap(data[:stacktrace])) do
+      true -> nil
+      false -> kind
     end
   end
 
