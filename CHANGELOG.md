@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `inject: false`: capture pages without the bar in them (ADR 04)
+- `project_root` in `list_pages`, `page_summary`, MCP instructions and the boot line (ADR 15)
+- Changed counts: `begin`, `commit`, `rollback` are no longer queries or N+1 (ADR 08, 13, 15)
+- Setup guide, usage rules and skill: several checkouts, screenshots, when to use it
+
 ## [0.0.8] - 2026-12-03
 
 - Opt-in Telemetry plugin: any event or span a page triggers, by name, prefix or metrics module (ADR 18)

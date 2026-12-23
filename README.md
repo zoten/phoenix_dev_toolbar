@@ -165,6 +165,9 @@ config :phoenix_dev_toolbar,
   # mcp: [clients: ["192.168.1.0/24"]],
   # Cap on one MCP result, in bytes (default 60_000; :infinity for none)
   # mcp: [max_result_bytes: 60_000],
+  # false captures pages without showing the bar (screenshots, agents): the panel
+  # and MCP still work, see "Hiding the bar, or turning it off"
+  # inject: false,
   # The toolbar makes room so the page scrolls clear of it; false lets it overlap
   # (the dock menu's toggle overrides this per browser)
   reserve_space: true,
@@ -213,9 +216,18 @@ unless you set `config :phoenix_dev_toolbar, enabled: true`. For a custom Mix en
 is not compiled there when declared `only: :dev`, so list that env too
 (`only: [:dev, :local]`) AND set `enabled: true`.
 
-### Turning it off for one run
+### Hiding the bar, or turning it off
 
-Keep the dependency and the plug, and drive `enabled` from an environment variable:
+To take the bar out of the page (clean screenshots, an agent driving a browser) and keep everything else, turn off the injection only:
+
+```elixir
+# config/dev.exs
+config :phoenix_dev_toolbar, inject: System.get_env("DEV_TOOLBAR_BAR") != "0"
+```
+
+With `DEV_TOOLBAR_BAR=0 mix phx.server` the app's HTML is untouched, while pages are still captured: `Report`, the MCP server and the panel at `/__pdt/panel` work as usual. What needs the script in the page is off: the bar, the element inspector and the client side `phx:` event log.
+
+To turn off capture as well, drive `enabled` instead (agents then lose the MCP server too):
 
 ```elixir
 # config/dev.exs
@@ -239,6 +251,8 @@ Report.latest(path: "/posts") |> Report.n_plus_one()
 ```
 
 It sees what the panel sees, for as long as the toolbar keeps it (10 minutes by default). A separate `mix run` starts another VM with nothing captured.
+
+Agents that take screenshots can set `inject: false` rather than disabling the toolbar: see "Hiding the bar, or turning it off".
 
 Agents that drive a browser can open the panel in a tab of its own: `/__pdt/panel?path=/posts` shows the newest `/posts` page, `/__pdt/panel` the newest page. Its rows carry `data-pdt-*` attributes with raw values (microseconds, counts, sids), listed in the `PhoenixDevToolbar.Plug` docs.
 
@@ -294,7 +308,19 @@ url = "http://localhost:4000/__pdt/mcp"
 
 Claude Code asks once to approve a server from the project's `.mcp.json`; `/mcp` shows whether it is connected. Older Codex releases also need `experimental_use_rmcp_client = true` for HTTP servers.
 
-MCP clients connect when the agent starts. If the dev server was not running then, the tools fail with a refused connection (`ECONNREFUSED`) until the client reconnects, even after the server is up: start the dev server first, or reconnect it from the agent (`/mcp` in Claude Code). A dev server restart drops the connection the same way.
+MCP clients connect when the agent starts. Claude Code retries a refused connection for a few seconds, then gives up until you reconnect it (`/mcp`), even once the server is up; other clients may not retry at all. Start the dev server first, or reconnect after starting it.
+
+#### Several checkouts, one dev server each
+
+With a dev server per git worktree or checkout, each on its own `PORT`, one `.mcp.json` serves them all: Claude Code expands variables in the URL.
+
+```json
+{"mcpServers": {"phoenix-dev-toolbar": {"type": "http", "url": "http://localhost:${PORT:-4000}/__pdt/mcp"}}}
+```
+
+Start the agent with the same `PORT` as its server. Other clients may not expand variables (Codex keeps one URL per user): use the `curl` recipe above there. An agent that works across checkouts in one session does the same, changing the port.
+
+`list_pages` and `page_summary` return `project_root`, the directory of the checkout that server runs, and so does the boot log line: compare it with the working directory before trusting a number.
 
 After upgrading `phoenix_dev_toolbar`, reconnect the MCP client (`/mcp` in Claude Code): a client keeps the tool list it read when it connected, so new tools and fields stay hidden until then. The server cannot push a tool list change (it answers POST only); `serverInfo.version` in its `initialize` reply names the release.
 
@@ -304,7 +330,7 @@ If the dev server listens on a LAN address (so phones can reach it), use that ad
 {"mcpServers": {"phoenix-dev-toolbar": {"type": "http", "url": "http://${PHX_IP:-127.0.0.1}:4000/__pdt/mcp"}}}
 ```
 
-The MCP URL must use an address the server listens on: bind `0.0.0.0` (`http: [ip: {0, 0, 0, 0}]`) or use the same `PHX_IP` in both. The first page request after boot logs the URL (`[phoenix_dev_toolbar] MCP at ...`), with a note when the endpoint listens on 127.0.0.1 only.
+The MCP URL must use an address the server listens on: bind `0.0.0.0` (`http: [ip: {0, 0, 0, 0}]`) or use the same `PHX_IP` in both. The first page request after boot logs the URL and the checkout (`[phoenix_dev_toolbar] MCP at ... for the checkout at ...`), with a note when the endpoint listens on 127.0.0.1 only.
 
 The variable must be set in the agent's environment too, not only the server's. Agents elsewhere (a container, a VM, another device) need their addresses allowed:
 
@@ -313,7 +339,7 @@ The variable must be set in the agent's environment too, not only the server's. 
 config :phoenix_dev_toolbar, mcp: [clients: ["192.168.1.0/24", "172.17.0.0/16"]]
 ```
 
-`clients: :any` accepts everyone who reaches the server, proxies included: anyone on the network can then read what the toolbar captured. Anything on this machine that relays to the dev server (an SSH forward, socat, a local proxy without `X-Forwarded-*` headers, a VM or container with user-mode NAT) counts as this machine, as it already does for loopback.
+`clients: :any` accepts everyone who reaches the server, proxies included: anyone on the network can then read what the toolbar captured, and the project's directory path. Anything on this machine that relays to the dev server (an SSH forward, socat, a local proxy without `X-Forwarded-*` headers, a VM or container with user-mode NAT) counts as this machine, as it already does for loopback.
 
 The package ships [usage rules](https://hexdocs.pm/usage_rules) and a skill that teaches coding agents this check-before-and-after routine. With `usage_rules` in your project, a skills-only config:
 
@@ -344,9 +370,12 @@ Known conflicts with Tidewave 0.9:
 
 ## Troubleshooting
 
-**The agent's MCP tools fail with `ECONNREFUSED`.** The client tried to connect before the dev server listened, or the server restarted: reconnect it from the agent (`/mcp` in Claude Code). If the server listens on a LAN address only, the URL must use that address (see "MCP server"). The boot log line `[phoenix_dev_toolbar] MCP at ...` shows the URL, and says when the server is bound to 127.0.0.1 only.
+**The agent's MCP tools fail with `ECONNREFUSED`.** The client gave up before the dev server listened, or the server restarted: reconnect it from the agent (`/mcp` in Claude Code). Check the port too: it must be this checkout's server (see "Several checkouts, one dev server each"). If the server listens on a LAN address only, the URL must use that address (see "MCP server"). The boot log line `[phoenix_dev_toolbar] MCP at ...` shows the URL, and says when the server is bound to 127.0.0.1 only.
+
+**The numbers do not match the code you are editing.** Another checkout's server may be answering: `project_root` in `list_pages` names the one you reached.
 
 **The toolbar does not appear.**
+- `inject: false` hides it on purpose (see "Hiding the bar, or turning it off").
 - It is on only under `MIX_ENV=dev` (see "When it is on").
 - `plug PhoenixDevToolbar.Plug` must be inside the endpoint's `if code_reloading?` block.
 - It injects only into top-level HTML documents answered with status 200 that have a `</body>`. Compressed responses (a `content-encoding` other than `identity`), JSON, fragments and iframe or fetch requests get nothing.

@@ -20,6 +20,8 @@ Find, without changing anything:
 - The dev server's address and port: `http: [ip: ..., port: ...]` for the endpoint in
   `config/dev.exs`, or a `PORT` read in `config/runtime.exs`. Default
   `localhost:4000`. Call it `<host>:<port>` below.
+- Whether the project runs several checkouts or worktrees at once, one dev server
+  each on its own port: step 5 then uses a variable in the URL.
 - Any existing `phoenix_dev_toolbar` dependency (often a `github:` or `path:` one),
   plug or config: update those instead of adding duplicates.
 - The agent instructions file (`AGENTS.md` or `CLAUDE.md`) and whether it holds a
@@ -65,7 +67,16 @@ config :my_app, MyApp.Repo, stacktrace: true
 ```
 
 Everything else is optional (README, "Configuration"). Leave it out unless the user
-asks.
+asks. One case to offer: when screenshots or browser tools must not show the bar, use
+`inject: false`, never `enabled: false`:
+
+```elixir
+# DEV_TOOLBAR_BAR=0 hides the bar; capture, MCP and /__pdt/panel keep working
+config :phoenix_dev_toolbar, inject: System.get_env("DEV_TOOLBAR_BAR") != "0"
+```
+
+If the app already sets `enabled:` from a variable to get clean screenshots, propose
+this instead: `enabled: false` also removes capture and the MCP server.
 
 ## 4. Check the install
 
@@ -79,7 +90,9 @@ asks.
    ```
 
    1 means the toolbar's loader was injected. 0 on a page that answered 200 HTML
-   means the plug is not reached: recheck step 2 and that `MIX_ENV=dev`.
+   means the plug is not reached: recheck step 2 and that `MIX_ENV=dev`. With
+   `inject: false` it is always 0: check that the page was captured instead, with
+   `list_pages` (step 5).
 
 ## 5. MCP server
 
@@ -98,6 +111,18 @@ Other clients (Cursor, VS Code) and the JSON forms are in the README, "MCP serve
 If the project already has an `.mcp.json`, add the `phoenix-dev-toolbar` entry to its
 `mcpServers` instead of replacing the file.
 
+**Several checkouts.** When each checkout runs its own dev server on its own `PORT`,
+write the port as a variable in the committed `.mcp.json` (Claude Code expands it):
+
+```json
+{"mcpServers": {"phoenix-dev-toolbar": {"type": "http", "url": "http://<host>:${PORT:-4000}/__pdt/mcp"}}}
+```
+
+The agent must start with the same `PORT` as its server: tell the user. For a client
+that does not expand variables (Codex keeps one URL per user), or a session that works
+across checkouts, use the `curl` recipe below with each server's port.
+`list_pages` and `page_summary` return `project_root`, the checkout that answered.
+
 Check it, with the dev server running:
 
 ```sh
@@ -110,10 +135,9 @@ A JSON `result` means it works. A 403 or a refused connection: README,
 reconnect (`/mcp` in Claude Code, which also asks the user to approve a project
 server once): tell the user.
 
-Clients connect when the agent starts: if the dev server was not running then,
-every tool call fails with `ECONNREFUSED` until the client reconnects, even once the
-server is up. Tell the user to start the dev server first, or to reconnect after
-starting it (and after each server restart).
+Clients connect when the agent starts. Claude Code retries a refused connection for
+a few seconds, then gives up until it is reconnected, even once the server is up.
+Tell the user to start the dev server first, or to reconnect after starting it.
 
 After a `phoenix_dev_toolbar` upgrade, the client keeps the tool list it read at
 connect time: tell the user to reconnect it (`/mcp` in Claude Code) to see new
@@ -133,6 +157,9 @@ Query and N+1 fields worth knowing (with the repo's `stacktrace: true`):
   count) and `callers` (frame and count).
 - `noise: "check_repo_status"` tags `Phoenix.Ecto.CheckRepoStatus` queries:
   summary counts leave them out (`queries.noise`).
+- `transaction: "begin"`, `"commit"` or `"rollback"` marks transaction control: listed
+  in `page_queries`, left out of counts and N+1 (`queries.transactions`, with its own
+  `failed`).
 - Inferred `handle_info` callbacks have `duration_us: null`.
 
 The before/after loop for checking a change:
@@ -150,24 +177,30 @@ variable such as `PHX_IP`, write the URL as
 
 The MCP URL must use an address the server listens on: bind `0.0.0.0`
 (`http: [ip: {0, 0, 0, 0}]`) or use the same `PHX_IP` in both. The first tracked
-request after boot logs `[phoenix_dev_toolbar] MCP at <url>` (with a note when the
+request after boot logs `[phoenix_dev_toolbar] MCP at <url> for the checkout at <dir>` (with a note when the
 endpoint listens on 127.0.0.1 only): read it from the dev server's output.
 
 ## Without an MCP client (subagents, scripts)
 
 Subagents and scripts often do not inherit the agent's MCP connection. The
 endpoint is plain JSON-RPC over HTTP (no `initialize`, no version header), so
-`curl` works. Give subagents this recipe in their brief.
+`curl` works. Give subagents this recipe in their brief, with the port of the server
+that runs their checkout.
 
 ```sh
+base=http://<host>:<port>
+
 # 1. Load the page (dead render only: no connected mount, no LiveView events)
-curl -s -o /dev/null -H 'Accept: text/html' http://<host>:<port>/posts
+curl -s -o /dev/null -H 'Accept: text/html' "$base/posts"
 
 # 2. Call a tool; the result is JSON text in result.content[0].text
 mcp() { local args="${2:-}"; [ -n "$args" ] || args='{}'
   curl -s -X POST -H 'content-type: application/json' \
   -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$args}}" \
-  http://<host>:<port>/__pdt/mcp | jq -r '.result.content[0].text // .error.message'; }
+  "$base/__pdt/mcp" | jq -r '.result.content[0].text // .error.message'; }
+
+# 3. Is this the right checkout? Compare with your working directory
+mcp list_pages '{"limit":1}' | jq -r .project_root
 
 mcp page_summary '{"path":"/posts"}'
 mcp page_queries '{"path":"/posts","group_by":"caller"}'
@@ -214,11 +247,12 @@ mkdir -p .claude/skills
 cp -r deps/phoenix_dev_toolbar/usage-rules/skills/phoenix-dev-toolbar-report .claude/skills/
 ```
 
-For the usage rules, add one line to the agent instructions file, outside any
-`usage-rules` block:
+For the usage rules, add these lines to the agent instructions file, outside any
+`usage-rules` block (an agent that is not told when to use the toolbar rarely does):
 
 ```markdown
 - Before checking how a page behaves at runtime (queries, N+1, LiveView timings, errors), read `deps/phoenix_dev_toolbar/usage-rules.md`.
+- After changing how a page loads data, measure it with the `phoenix-dev-toolbar` MCP tools (or their `curl` recipe) before and after, and report the query counts. Its data comes from the running dev server: no extra logging or test needed.
 ```
 
 Do not add `file:` and `usage_rules: [:phoenix_dev_toolbar]` to the `usage_rules`
@@ -232,7 +266,8 @@ the diff of the instructions file after the sync.
 
 - The dependency is `only: :dev`, the plug sits inside `if code_reloading?`, and both
   compiles of step 4 pass.
-- The page curl shows the toolbar and the MCP ping answers.
+- The page curl shows the toolbar (or `list_pages` shows the page, with
+  `inject: false`), the MCP ping answers, and `project_root` is this checkout.
 - The skill is in the agent's skills directory, and the instructions file points at
   the usage rules.
 - You told the user to restart or reconnect the agent for the MCP server, and which

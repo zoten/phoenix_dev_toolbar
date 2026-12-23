@@ -13,6 +13,8 @@ assumptions. Full API: the `PhoenixDevToolbar.Report` docs.
 - You changed how a page loads data, a context function it calls, or a LiveView
   callback, and want to confirm the effect.
 - The user says a page is slow or runs too many queries.
+- You are about to add query logging, a telemetry handler or a throwaway test to
+  count queries: the running dev server already has the numbers.
 - Before claiming "the N+1 is fixed", "fewer queries" or "no errors".
 
 ## 1. Reach the running app
@@ -45,6 +47,9 @@ The data lives in the dev server's VM (`mix phx.server` or `mix dev`, in dev).
     http://localhost:4000/__pdt/mcp | jq -r '.result.content[0].text // .error.message'
   ```
 
+  Several checkouts run at once? Use the port of your checkout's server, and
+  check that `project_root` in the `list_pages` or `page_summary` result is your
+  working directory: otherwise you are measuring other code.
 - With Tidewave: run the code below through `project_eval`.
 - With only a browser tool: skip the Elixir below and read the standalone
   panel, `http://localhost:4000/__pdt/panel?path=/posts`, through its
@@ -67,6 +72,8 @@ reconnect it (`/mcp` in Claude Code).
   load the page in their browser.
 - A LiveView event (click, form submit) needs a real browser: a browser
   automation tool, or ask the user to do it.
+- Screenshots without the bar: `config :phoenix_dev_toolbar, inject: false` keeps
+  capturing. `enabled: false` does not: do not use it for that.
 
 ## 3. Read the baseline
 
@@ -88,9 +95,11 @@ Check, in this order:
   `:async` for task queries, such as `assign_async` or `start_async`; their
   `duration_us` is nil, so sum or sort with a default).
   `queries` counts leave out framework noise (`Phoenix.Ecto.CheckRepoStatus`,
-  counted in `queries.noise`; `callbacks.heaviest` is the callback with the most
+  counted in `queries.noise`) and transaction control (`begin`, `commit`,
+  `rollback`, counted in `queries.transactions`, with their own `failed`).
+  `callbacks.heaviest` is the callback with the most
   queries plus its top callers, and `Report.query_groups(page, :caller, event: "save")`
-  counts queries per caller). These items are compact (no SQL,
+  counts queries per caller. These items are compact (no SQL,
   params or assigns): use `queries/2` and `callbacks/2`, or `summary(page,
   verbose: true)` (`page_summary` with `verbose: true`), for the detail.
 
@@ -131,7 +140,8 @@ after_sid)` in Elixir (deltas, N+1 and errors fixed or new; mind its
 - `Report.queries(page)`: every query with SQL, params, rows and timings, the
   `callback` and `event` it ran in (`:request` outside any LiveView callback),
   `caller`, and `noise` (`"check_repo_status"` or `"framework"` for queries
-  the framework runs on every dev request; nil for the app's own).
+  the framework runs on every dev request; nil for the app's own) and
+  `transaction` (`:begin`, `:commit`, `:rollback`, nil for a query).
 - `Report.telemetry(page)`: the host's `:telemetry` spans and events when the
   opt-in Telemetry plugin is configured (`name:` substring and `kind:`
   filters), `[]` otherwise; `summary.telemetry.by_name` has the busiest names.
