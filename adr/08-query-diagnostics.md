@@ -79,6 +79,11 @@ A hand-written statement with a comment around it is not recognised and counts a
 (`Repo.transaction` is not affected). It is never `framework` noise: only a `CheckRepoStatus` frame
 makes it noise, and then it is noise and not `transaction`, so it is counted once.
 
+Those statements also delimit the transactions read with their locks (ADR 20). For
+that, SQL cut at 8 KB keeps its last 200 bytes besides (`sql_tail`, on a UTF-8
+boundary): a `FOR UPDATE` clause comes last. The full export adds `txn` and `lock` to
+each query.
+
 **EXPLAIN** (`PhoenixDevToolbar.Explain`).
 - Capture, in `collect/3` (the host process): a query whose SQL starts with `SELECT`
   or `WITH` (after whitespace and comments) and is stored whole (8 KB, ADR 03) keeps

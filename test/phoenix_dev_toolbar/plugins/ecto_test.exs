@@ -218,6 +218,20 @@ defmodule PhoenixDevToolbar.Plugins.EctoTest do
     refute stored =~ "hunter2"
   end
 
+  test "keeps the end of SQL it cut, on a character boundary, and only then", %{sid: sid} do
+    long = "SELECT " <> String.duplicate("é", 6_000) <> " FROM users FOR UPDATE"
+
+    run_query(sid, query_metadata(%{query: long}))
+    run_query(sid, query_metadata(%{query: "SELECT 1 FOR UPDATE"}))
+
+    assert [%Event{data: %{sql: cut, sql_tail: tail}}, %Event{data: short}] = Store.events(sid)
+    assert String.ends_with?(cut, " [truncated]")
+    assert String.ends_with?(tail, "é FROM users FOR UPDATE")
+    assert byte_size(tail) <= 200
+    assert String.valid?(tail)
+    refute Map.has_key?(short, :sql_tail)
+  end
+
   test "skips, with a warning, configured modules that are not repos" do
     put_app_env(:repos, [DemoWeb.HelloPlug])
 

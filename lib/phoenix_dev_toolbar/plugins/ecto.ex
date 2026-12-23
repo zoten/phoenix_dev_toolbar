@@ -63,6 +63,8 @@ defmodule PhoenixDevToolbar.Plugins.Ecto do
   @n_plus_one 5
   # With `self()`, at most 5 pids per query.
   @callers 4
+  # The end of cut SQL kept besides it: `FOR UPDATE` comes last (ADR 20).
+  @tail_bytes 200
 
   @impl PhoenixDevToolbar.Plugin
   def init(opts) do
@@ -283,8 +285,23 @@ defmodule PhoenixDevToolbar.Plugins.Ecto do
       explain: Explain.capture(raw_sql, sql, metadata[:params])
     }
 
+    data = put_tail(data, raw_sql, sql)
+
     {:record, Event.new(:ecto, :query, data, duration: total(measurements))}
   end
+
+  # Only for SQL that was cut: at most @tail_bytes, copied so the rest is not
+  # held, and starting on a UTF-8 character.
+  defp put_tail(data, raw, stored) when is_binary(raw) and raw != stored do
+    size = min(byte_size(raw), @tail_bytes)
+    tail = raw |> binary_part(byte_size(raw) - size, size) |> character_start()
+    Map.put(data, :sql_tail, :binary.copy(tail))
+  end
+
+  defp put_tail(data, _raw, _stored), do: data
+
+  defp character_start(<<0b10::2, _::6, rest::binary>>), do: character_start(rest)
+  defp character_start(tail), do: tail
 
   # The processes this one works for (ADR 02): a proper walk, bounded.
   defp callers([pid | rest], left) when left > 0 and is_pid(pid),
