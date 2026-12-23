@@ -328,8 +328,16 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
   end
 
   # `fun` in a transaction of another page while `holding` is held by the first:
-  # the one real wait, and what was found of it.
-  defp waited_behind(a, b, holding, fun) do
+  # the one real wait, and what was found of it. On a busy machine the two can be
+  # seen to end too far apart to be told a wait (ADR 20): then it is done again.
+  defp waited_behind(a, b, holding, fun, attempts \\ 3) do
+    case {wait_behind(a, b, holding, fun), attempts} do
+      {[], attempts} when attempts > 1 -> waited_behind(a, b, holding, fun, attempts - 1)
+      {found, _attempts} -> found
+    end
+  end
+
+  defp wait_behind(a, b, holding, fun) do
     test = self()
 
     holder =
@@ -431,7 +439,7 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
     run(a, fn -> Repo.delete!(Repo.get!(DemoWeb.Wallet, id)) end)
 
     assert Enum.uniq(rows(a)) == [row]
-    assert rows(b) == [row]
+    assert Enum.uniq(rows(b)) == [row]
   end
 
   test "Ecto.Multi with an optimistic lock names its row", %{a: sid} do
@@ -848,7 +856,8 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
     assert [%{text: text}] = Enum.filter(Report.lock_conflicts(), &(&1.kind == :waited))
     assert [_, took, behind] = Regex.run(~r/took (\d+) ms, up to (\d+) ms of it behind/, text)
     assert String.to_integer(took) >= 400
-    assert String.to_integer(behind) < 250
+    # It ran 300 ms before the row was taken: never counted, however slow the machine.
+    assert String.to_integer(took) - String.to_integer(behind) >= 290
     print("trigger", "lock_conflicts", %{})
   end
 

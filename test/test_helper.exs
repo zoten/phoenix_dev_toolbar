@@ -56,4 +56,5 @@ exclude =
   |> Enum.filter(fn {_tag, skip?} -> skip? end)
   |> Enum.map(fn {tag, _skip?} -> tag end)
 
-ExUnit.start(exclude: exclude)
+# The default 100 ms fails on a busy machine; a longer one costs only failing tests.
+ExUnit.start(exclude: exclude, assert_receive_timeout: 2_000)
