@@ -34,7 +34,8 @@ calls):
 Both modules are loaded before the patterns are set.
 
 **Match specs** copy a tag and nothing else, so a trace message stays under 50
-words whatever the message and the assigns weigh. Never the arguments, never
+words whatever the message and the assigns weigh (a large `event` binary is shared, not
+copied, and let go when the tracer hibernates). Never the arguments, never
 `return_trace`: both carry the socket.
 
 | Message | Tag | Shown as |
@@ -77,13 +78,18 @@ counts per callback span ([ADR 08](./08-query-diagnostics.md)).
 
 **Bounds.**
 
-- 50 events a second per process, the rest counted in `skipped`.
+- 50 events a second per process and 100 per page (sid), over windows of one second that
+  start at a message; the rest is counted in `skipped`, as is an event the Store refused.
+  They are stored outside the session's 200 events a second
+  (`Store.insert_unmetered/2`), so they never cost a page its queries.
 - Message events have their own 500 cap per session. Those trimmed past a cap
   count for the plugin, not in the session's `trimmed`, which says queries or
   callbacks may be missing ([ADR 03](./03-event-storage.md)).
 - The tracer's mailbox, off heap, is read every 500 trace messages: past 10 000
-  the session is destroyed, the mailbox drained, one line logged, and tracing
-  stays off until the server restarts.
+  (about 5 000 handled messages, one large broadcast over many tabs) the session is
+  destroyed, the mailbox drained and one line logged. Tracing resumes after 30 s, on the
+  same LiveViews and those mounted meanwhile; the third flood ends it until the server
+  restarts. The check runs in the tracer: a suspended tracer is not protected.
 
 **Fallback.** On OTP 26, when a pattern matches no function (a LiveView that
 renamed it) or when the session cannot be set up, one line is logged, there is no
@@ -110,9 +116,9 @@ schedulers, time from `send` until the LiveView has handled the message, a
 So about 1.5 µs more per message, whatever the size of the assigns. Untraced
 processes pay nothing.
 
-The message events share the session's 200 events a second and its 2000 events
-with everything else: the per process limit keeps one LiveView from starving its
-queries.
+The message events share the session's 2000 events with everything else, at most 500
+of them. A busy page keeps few seconds of messages: at 50 a second, 500 are 10 s. The
+queries of a trimmed message read as inferred again.
 
 ## Open limits
 
@@ -125,8 +131,9 @@ queries.
   callback runs.
 - `skipped` shows on the process's next recorded message: a burst that ends the
   traffic is never told.
-- Twenty busy processes of one page can together pass the session's 200 events a
-  second, which drops queries too (counted as dropped).
-- Reloading LiveView's own modules in a running server drops the patterns.
+- Past 20 LiveViews the oldest is no longer traced, which on a page with many nested
+  ones is their parent.
+- Reloading LiveView's own modules in a running server drops the patterns until the
+  plugins attach again.
 - A crash in a message shows on its entry and row, not in the errors lists or the
   error badge.

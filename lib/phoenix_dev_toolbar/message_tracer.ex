@@ -37,13 +37,18 @@ defmodule PhoenixDevToolbar.MessageTracer do
   @max_pids 20
   @per_second 50
   # The tracer's own mailbox, read every @check_every trace messages.
+  # Per page (sid), all its processes: these events skip the Store's budget.
+  @per_second_sid 100
   @max_queue 10_000
+  # A flood pauses the tracing; the last of @max_floods ends it.
+  @pause_ms 30_000
+  @max_floods 3
   @check_every 500
   @tag_bytes 128
   @flags [:call, :arity, :return_to, :monotonic_timestamp]
   # Set while a session is up: the only thing a host process reads.
   @active {MessageTracer, :active}
-  # Set by a flood, for the life of the VM.
+  # Set by the last flood, for the life of the VM.
   @flooded {MessageTracer, :flooded}
 
   ## Private functions of LiveView, checked on 1.1.0 to 1.2.18
@@ -101,7 +106,10 @@ defmodule PhoenixDevToolbar.MessageTracer do
   `patterns:` (`patterns/0`).
   """
   @spec start_link(keyword()) :: GenServer.on_start()
-  def start_link(opts), do: GenServer.start_link(MessageTracer, opts, name: MessageTracer)
+  def start_link(opts) do
+    # Hibernating lets go of a large `event` binary a tag was cut from.
+    GenServer.start_link(MessageTracer, opts, name: MessageTracer, hibernate_after: 1_000)
+  end
 
   @doc """
   Turns tracing on or off, as the attached plugins ask (the Collector). Off
@@ -147,7 +155,12 @@ defmodule PhoenixDevToolbar.MessageTracer do
        pids: %{},
        # The watched pids, newest first.
        newest: [],
-       seen: 0
+       seen: 0,
+       # sid => {window start, messages recorded in it}
+       sids: %{},
+       floods: 0,
+       # After a flood: {timer, watched {pid, sid}, newest first}.
+       paused: nil
      }}
   end
 
@@ -155,9 +168,15 @@ defmodule PhoenixDevToolbar.MessageTracer do
   def handle_call({:configure, true}, _from, state), do: {:reply, :ok, turn_on(state)}
 
   def handle_call({:configure, false}, _from, state),
-    do: {:reply, :ok, %{close(state) | failed?: false}}
+    do: {:reply, :ok, %{(state |> close() |> unpause()) | failed?: false}}
 
   @impl GenServer
+  # Mounted during a pause: traced once it is over.
+  def handle_cast({:watch, pid, sid}, %{paused: {timer, watched}} = state) do
+    watched = Enum.take([{pid, sid} | List.keydelete(watched, pid, 0)], @max_pids)
+    {:noreply, %{state | paused: {timer, watched}}}
+  end
+
   def handle_cast({:watch, _pid, _sid}, %{session: nil} = state), do: {:noreply, state}
 
   def handle_cast({:watch, pid, sid}, %{pids: pids} = state) when is_map_key(pids, pid),
@@ -168,7 +187,7 @@ defmodule PhoenixDevToolbar.MessageTracer do
 
   @impl GenServer
   def handle_info({:trace_ts, pid, :call, _mfa, tag, at}, state),
-    do: {:noreply, traced(update(state, pid, &call(&1, tag, at)))}
+    do: {:noreply, state |> call(pid, tag, at) |> traced()}
 
   # `return_to` is sent too when an exception unwinds past the traced function:
   # it then names `:gen_server`, which catches what a LiveView raises.
@@ -199,6 +218,11 @@ defmodule PhoenixDevToolbar.MessageTracer do
     end
   end
 
+  def handle_info({:resume, ref}, %{paused: {{_timer, ref}, watched}} = state) do
+    state = open_session(%{state | paused: nil})
+    {:noreply, watched |> Enum.reverse() |> Enum.reduce(state, &rewatch/2)}
+  end
+
   def handle_info(_message, state), do: {:noreply, state}
 
   @impl GenServer
@@ -209,7 +233,7 @@ defmodule PhoenixDevToolbar.MessageTracer do
 
   ## Session
 
-  defp turn_on(%{session: nil, failed?: false} = state) do
+  defp turn_on(%{session: nil, failed?: false, paused: nil} = state) do
     case {:persistent_term.get(@flooded, false), state.available?} do
       {true, _available?} ->
         state
@@ -226,7 +250,15 @@ defmodule PhoenixDevToolbar.MessageTracer do
     end
   end
 
-  defp turn_on(state), do: state
+  defp turn_on(%{session: nil} = state), do: state
+
+  # Reloading a LiveView module drops its pattern: attaching again restores it.
+  defp turn_on(state) do
+    case set_patterns(state.session, state.patterns) do
+      :ok -> state
+      {:no_match, mfa} -> state |> close() |> no_match(mfa)
+    end
+  end
 
   defp open_session(state) do
     # A pattern on a module that is not loaded matches nothing.
@@ -241,14 +273,9 @@ defmodule PhoenixDevToolbar.MessageTracer do
         :persistent_term.put(@active, true)
         %{state | session: session}
 
-      {:no_match, {module, function, arity}} ->
+      {:no_match, mfa} ->
         destroy_session(session)
-
-        fail(
-          state,
-          "message tracing is off: #{inspect(module)}.#{function}/#{arity} matches no " <>
-            "function (phoenix_live_view #{Application.spec(:phoenix_live_view, :vsn)})"
-        )
+        no_match(state, mfa)
     end
   catch
     kind, reason ->
@@ -257,6 +284,14 @@ defmodule PhoenixDevToolbar.MessageTracer do
         "message tracing is off, the trace session could not be set up: " <>
           Truncate.banner(kind, reason)
       )
+  end
+
+  defp no_match(state, {module, function, arity}) do
+    fail(
+      state,
+      "message tracing is off: #{inspect(module)}.#{function}/#{arity} matches no " <>
+        "function (phoenix_live_view #{Application.spec(:phoenix_live_view, :vsn)})"
+    )
   end
 
   defp set_patterns(session, patterns) do
@@ -280,7 +315,7 @@ defmodule PhoenixDevToolbar.MessageTracer do
     destroy_session(session)
     Enum.each(pids, fn {_pid, entry} -> Process.demonitor(entry.monitor, [:flush]) end)
     drain()
-    %{state | session: nil, pids: %{}, newest: [], seen: 0}
+    %{state | session: nil, pids: %{}, newest: [], seen: 0, sids: %{}}
   end
 
   defp drain do
@@ -292,7 +327,7 @@ defmodule PhoenixDevToolbar.MessageTracer do
     end
   end
 
-  # More trace messages than we can handle: off for good, before the mailbox
+  # More trace messages than we can handle: the session goes before the mailbox
   # weighs on the node.
   defp traced(%{seen: seen} = state) when seen < @check_every, do: %{state | seen: seen + 1}
 
@@ -303,16 +338,42 @@ defmodule PhoenixDevToolbar.MessageTracer do
     end
   end
 
-  defp flooded(state) do
+  defp flooded(%{floods: floods} = state) when floods + 1 >= @max_floods do
     :persistent_term.put(@flooded, true)
-
-    Logger.warning(
-      "[phoenix_dev_toolbar] message tracing stopped: more than #{@max_queue} trace " <>
-        "messages waiting. It stays off until the server restarts"
-    )
-
+    warn_flood("stopped", "It stays off until the server restarts")
     close(state)
   end
+
+  # A burst over many tabs is over soon: the same LiveViews are traced again
+  # after the pause.
+  defp flooded(state) do
+    watched = for pid <- state.newest, do: {pid, state.pids[pid].sid}
+    warn_flood("paused", "It resumes in #{div(@pause_ms, 1000)} s")
+    state = close(state)
+    # Mounts are noted during the pause.
+    :persistent_term.put(@active, true)
+    ref = make_ref()
+    timer = Process.send_after(self(), {:resume, ref}, @pause_ms)
+    %{state | floods: state.floods + 1, paused: {{timer, ref}, watched}}
+  end
+
+  defp warn_flood(what, next) do
+    Logger.warning(
+      "[phoenix_dev_toolbar] message tracing #{what}: more than #{@max_queue} trace " <>
+        "messages waiting. #{next}"
+    )
+  end
+
+  defp unpause(%{paused: nil} = state), do: state
+
+  defp unpause(%{paused: {{timer, _ref}, _watched}} = state) do
+    _ = Process.cancel_timer(timer)
+    _ = :persistent_term.erase(@active)
+    %{state | paused: nil}
+  end
+
+  defp rewatch(_watched, %{session: nil} = state), do: state
+  defp rewatch({pid, sid}, state), do: add(state, pid, sid)
 
   ## Watched processes
 
@@ -346,8 +407,15 @@ defmodule PhoenixDevToolbar.MessageTracer do
     end
   end
 
-  defp forget(state, pid),
-    do: %{state | pids: Map.delete(state.pids, pid), newest: List.delete(state.newest, pid)}
+  defp forget(state, pid) do
+    {%{sid: sid}, pids} = Map.pop!(state.pids, pid)
+    state = %{state | pids: pids, newest: List.delete(state.newest, pid)}
+
+    case Enum.any?(pids, fn {_pid, entry} -> entry.sid == sid end) do
+      true -> state
+      false -> %{state | sids: Map.delete(state.sids, sid)}
+    end
+  end
 
   defp update(%{pids: pids} = state, pid, fun) do
     case pids do
@@ -356,21 +424,33 @@ defmodule PhoenixDevToolbar.MessageTracer do
     end
   end
 
-  # At most @per_second messages a second are recorded, the others counted.
-  defp call(entry, tag, at) do
-    case throttle(entry, at) do
-      %{in_window: n} = entry when n < @per_second ->
-        %{entry | in_window: n + 1, open: {tag, at}}
+  # At most @per_second messages a second of a process, and @per_second_sid of
+  # its page, are recorded, the others counted.
+  defp call(%{pids: pids, sids: sids} = state, pid, tag, at) when is_map_key(pids, pid) do
+    entry = Map.fetch!(pids, pid)
+    {window, count} = window({entry.window, entry.in_window}, at)
+    {sid_window, sid_count} = window(Map.get(sids, entry.sid, {nil, 0}), at)
 
-      entry ->
-        %{entry | skipped: entry.skipped + 1, open: nil}
+    case count < @per_second and sid_count < @per_second_sid do
+      true ->
+        entry = %{entry | window: window, in_window: count + 1, open: {tag, at}}
+        sids = Map.put(sids, entry.sid, {sid_window, sid_count + 1})
+        %{state | pids: %{pids | pid => entry}, sids: sids}
+
+      false ->
+        entry = %{entry | window: window, in_window: count, skipped: entry.skipped + 1, open: nil}
+        %{state | pids: %{pids | pid => entry}}
     end
   end
 
-  defp throttle(%{window: window} = entry, at) do
-    case window == nil or at - window >= System.convert_time_unit(1, :second, :native) do
-      true -> %{entry | window: at, in_window: 0}
-      false -> entry
+  defp call(state, _pid, _tag, _at), do: state
+
+  defp window({nil, _count}, at), do: {at, 0}
+
+  defp window({start, count}, at) do
+    case at - start >= System.convert_time_unit(1, :second, :native) do
+      true -> {at, 0}
+      false -> {start, count}
     end
   end
 
@@ -391,12 +471,15 @@ defmodule PhoenixDevToolbar.MessageTracer do
         duration: ended - started
       )
 
-    _ = notify(Store.insert(entry.sid, event), entry.sid)
-    %{entry | open: nil, skipped: 0}
+    recorded(Store.insert_unmetered(entry.sid, event), %{entry | open: nil})
   end
 
-  defp notify(:ok, sid), do: Notify.event(sid)
-  defp notify(_dropped, _sid), do: :ok
+  defp recorded(:ok, entry) do
+    _ = Notify.event(entry.sid)
+    %{entry | skipped: 0}
+  end
+
+  defp recorded(_no_session, entry), do: %{entry | skipped: entry.skipped + 1}
 
   defp describe({:async, component, kind, ref, key}) do
     %{

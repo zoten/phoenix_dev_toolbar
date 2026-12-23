@@ -224,6 +224,18 @@ defmodule PhoenixDevToolbar.Store do
     ArgumentError -> :no_session
   end
 
+  @doc """
+  Stores an event outside the session's `events_per_second` budget, which it
+  neither uses nor waits for. Only for a writer with a bound of its own (the
+  MessageTracer, ADR 19).
+  """
+  @spec insert_unmetered(Session.sid(), Event.t()) :: insert_result()
+  def insert_unmetered(sid, %Event{} = event) when is_binary(sid) do
+    do_insert(sid, event, limits())
+  rescue
+    ArgumentError -> :no_session
+  end
+
   @doc "Per plugin counters of `sid`: events kept and events trimmed past the cap."
   @spec plugin_counts(Session.sid()) :: %{
           atom() => %{count: integer(), trimmed: non_neg_integer()}

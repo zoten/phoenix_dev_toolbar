@@ -248,8 +248,6 @@ defmodule PhoenixDevToolbar.MessageTracerTest do
       settle(host)
 
       assert length(messages(sid)) == 50
-      # The page's queries keep their share of the Store's budget.
-      assert Store.insert(sid, Event.new(:ecto, :query, %{})) == :ok
 
       # The next second, without waiting for it.
       :sys.replace_state(MessageTracer, fn state ->
@@ -262,6 +260,50 @@ defmodule PhoenixDevToolbar.MessageTracerTest do
       settle(host)
 
       assert [%Event{data: %{message: ":tock", skipped: 150}}] = Enum.drop(messages(sid), 50)
+    end
+
+    test "messages leave the page's queries their whole budget" do
+      %{host: host, sid: sid} = open()
+      second = System.monotonic_time(:second)
+      for _ <- 1..60, do: send(host.pid, :tick)
+      settle(host)
+
+      # The mount's own events took a few of the 200; 50 messages would not fit.
+      for _ <- 1..170,
+          do: assert(Store.insert(sid, Event.new(:ecto, :query, %{}), second) == :ok)
+
+      assert {:ok, %{dropped: 0}} = Store.session(sid)
+    end
+
+    test "100 messages a second are recorded for one page, whatever its processes" do
+      pages = for _ <- 1..4, do: open()
+      [%{sid: sid} | _] = pages
+
+      # Four LiveViews of one page, as nested ones are.
+      for %{host: host} <- pages, do: MessageTracer.watch(host.pid, sid)
+      _ = :sys.get_state(MessageTracer)
+      for %{host: host} <- pages, _ <- 1..40, do: send(host.pid, :tick)
+      for %{host: host} <- pages, do: settle(host)
+
+      assert length(messages(sid)) == 100
+
+      skipped = for {_pid, entry} <- :sys.get_state(MessageTracer).pids, do: entry.skipped
+      recorded = for event <- messages(sid), do: event.data.skipped
+      assert Enum.sum(skipped) + Enum.sum(recorded) == 60
+    end
+
+    test "attaching again restores a pattern a module reload dropped" do
+      %{host: host, sid: sid} = open()
+      session = session_of_tracer()
+      [{mfa, _spec} | _] = MessageTracer.patterns()
+      _ = trace_mod().function(session, mfa, false, [:local])
+      send(host.pid, :unseen)
+      settle(host)
+
+      :ok = Collector.attach([@traced])
+      send(host.pid, :seen)
+      settle(host)
+      assert tags(sid) == [":seen"]
     end
 
     test "messages past their cap do not count as the session's trimmed events" do
@@ -295,20 +337,68 @@ defmodule PhoenixDevToolbar.MessageTracerTest do
       assert tags(newest.sid) == [":tick"]
     end
 
-    test "a flood stops the tracing until the next boot, with one line" do
-      on_exit(fn -> :persistent_term.erase(@flooded) end)
+    defp flood(host) do
+      capture_log(fn ->
+        :sys.suspend(MessageTracer)
+        for _ <- 1..8000, do: send(host.pid, :tick)
+        _ = render(host)
+        :sys.resume(MessageTracer)
+        _ = :sys.get_state(MessageTracer)
+      end)
+    end
+
+    # The end of the pause, without waiting for it.
+    defp resume do
+      %{paused: {{_timer, ref}, _watched}} = :sys.get_state(MessageTracer)
+      send(MessageTracer, {:resume, ref})
+      _ = :sys.get_state(MessageTracer)
+    end
+
+    test "a flood pauses the tracing, then the same and the new pages are traced" do
+      own_tracer([])
+      attach_plugins([@traced])
       %{host: host, sid: sid} = open()
 
-      log =
-        capture_log(fn ->
-          :sys.suspend(MessageTracer)
-          for _ <- 1..8000, do: send(host.pid, :tick)
-          _ = render(host)
-          :sys.resume(MessageTracer)
-          _ = :sys.get_state(MessageTracer)
-        end)
+      assert flood(host) =~ "message tracing paused: more than 10000 trace messages waiting"
+      assert %{session: nil} = :sys.get_state(MessageTracer)
+      # Attaching again does not end the pause.
+      attach_plugins([@traced])
+      assert session_of_tracer() == nil
 
-      assert log =~ "message tracing stopped: more than 10000 trace messages waiting"
+      mounted = open()
+      before = length(messages(sid))
+      _ = resume()
+
+      send(host.pid, :tock)
+      send(mounted.host.pid, :tock)
+      settle(host)
+      settle(mounted.host)
+      assert Enum.drop(tags(sid), before) == [":tock"]
+      assert tags(mounted.sid) == [":tock"]
+    end
+
+    test "turning the option off ends a pause" do
+      own_tracer([])
+      attach_plugins([@traced])
+      %{host: host} = open()
+      _ = flood(host)
+
+      attach_plugins([Plugins.LiveView])
+      assert %{paused: nil, session: nil} = :sys.get_state(MessageTracer)
+      refute :persistent_term.get(@active, false)
+    end
+
+    test "the third flood stops the tracing until the next boot, with one line" do
+      on_exit(fn -> :persistent_term.erase(@flooded) end)
+      own_tracer([])
+      attach_plugins([@traced])
+      %{host: host, sid: sid} = open()
+      _ = flood(host)
+      _ = resume()
+      _ = flood(host)
+      _ = resume()
+
+      assert flood(host) =~ "message tracing stopped: more than 10000 trace messages waiting"
       assert %{session: nil, pids: pids} = :sys.get_state(MessageTracer)
       assert pids == %{}
       refute :persistent_term.get(@active, false)
@@ -316,7 +406,7 @@ defmodule PhoenixDevToolbar.MessageTracerTest do
       assert Process.info(Process.whereis(MessageTracer), :message_queue_len) ==
                {:message_queue_len, 0}
 
-      assert length(messages(sid)) <= 50
+      assert length(messages(sid)) <= 150
       assert capture_log(fn -> attach_plugins([@traced]) end) == ""
       assert session_of_tracer() == nil
     end
