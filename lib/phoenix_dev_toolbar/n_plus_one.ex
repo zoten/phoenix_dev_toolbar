@@ -23,6 +23,7 @@ defmodule PhoenixDevToolbar.NPlusOne do
 
   alias PhoenixDevToolbar.Event
   alias PhoenixDevToolbar.NPlusOne
+  alias PhoenixDevToolbar.QueryFrames
 
   @max_keys 500
   @max_groups 50
@@ -64,7 +65,8 @@ defmodule PhoenixDevToolbar.NPlusOne do
   @doc """
   Folds an event. A query returns `:detected` when it reaches the threshold in
   its callback, `:repeated` past it, `:ok` otherwise. A `:n_plus_one_cleared`
-  event starts over; anything else changes nothing.
+  event starts over; transaction statements (`QueryFrames.transaction/1`) and
+  anything else change nothing.
   """
   @spec add(t(), Event.t()) :: {t(), :ok | :detected | :repeated}
   def add(%NPlusOne{threshold: threshold}, %Event{kind: :n_plus_one_cleared}),
@@ -72,7 +74,16 @@ defmodule PhoenixDevToolbar.NPlusOne do
 
   def add(%NPlusOne{threshold: false} = state, _event), do: {state, :ok}
 
-  def add(%NPlusOne{} = state, %Event{kind: :query, sid: sid, span: span} = event) do
+  def add(%NPlusOne{} = state, %Event{kind: :query, data: data} = event) do
+    case QueryFrames.transaction(data) do
+      nil -> add_query(state, event)
+      _control -> {state, :ok}
+    end
+  end
+
+  def add(state, _event), do: {state, :ok}
+
+  defp add_query(state, %Event{sid: sid, span: span} = event) do
     key = :erlang.phash2(key(event))
     counts = counts_in(state, sid, span)
 
@@ -87,8 +98,6 @@ defmodule PhoenixDevToolbar.NPlusOne do
         bump(state, event, sid, span, Map.put(counts, key, 1), 1)
     end
   end
-
-  def add(state, _event), do: {state, :ok}
 
   @doc "The detected groups, most recent first (at most 50)."
   @spec groups(t()) :: [group()]

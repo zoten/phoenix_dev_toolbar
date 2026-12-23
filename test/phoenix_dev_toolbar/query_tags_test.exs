@@ -10,7 +10,18 @@ defmodule PhoenixDevToolbar.QueryTagsTest do
   end
 
   test "a query without a source is tagged no source" do
-    assert QueryTags.tags(%{source: nil, sql: "BEGIN"}) == ["flag:no_source"]
+    assert QueryTags.tags(%{source: nil, sql: "SELECT 1"}) == ["flag:no_source"]
+  end
+
+  test "a transaction statement is tagged transaction, not no source" do
+    data = %{source: nil, sql: "begin", stacktrace: @app_frames}
+
+    assert QueryTags.tags(data) == ["flag:transaction"]
+    refute QueryTags.visible?(data, MapSet.new(["flag:transaction"]))
+    assert QueryTags.visible?(data, MapSet.new(["flag:no_source"]))
+
+    assert QueryTags.ordered(%{"flag:transaction" => 2}, 5) ==
+             {[{"flag:transaction", "transaction", 2}], 0}
   end
 
   test "framework and task queries carry their flags" do

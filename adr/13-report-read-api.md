@@ -67,7 +67,7 @@ Store, built for IEx and agents:
 - A query's `origin` (queries, briefs, `unattributed.origins`) is the first stacktrace
   frame, else the task function (`initial_call`), else `task in View.callback "event"`
   or `task in View` for a query run inside `Task.async` or `start_async` (ADR 08).
-  `queries/2`, `callbacks/2`, `n_plus_one/2` and `errors/2` return the full lists. `queries/2` takes filters, applied after the read so `n_plus_one?` still sees every query: `callback:` (atom or string, compared as a string, never turned into an atom), `event:`, `span:` and `seq_from:` / `seq_to:` (inclusive); `callbacks/2` takes `callback:` and `event:`. `query_groups(target, by, opts)` groups the queries by `:caller`, `:origin`, `:callback` or `:sql` (options as `queries/2` plus `noise:`, default false: framework queries are left out): each group has `key` (nil stays nil), `count`, `total_us`, `n_plus_one` (its flagged queries) and `sql` (the first query's, cut to 160 bytes; nil for `:sql`, whose key is the cut SQL), most queries first, then most time. The `:callback` key is the owning LiveComponent or LiveView, the callback name and the quoted event (`DemoWeb.PageLive handle_event "withdraw"`), so two clicks, two views and two components stay apart; the request's own render (the dead render) adds ` (dead render)`, so it never merges with the connected mount; a query no LiveView owns keeps `request`. Query rows carry `owner` and `dead_render?` for it.
+  `queries/2`, `callbacks/2`, `n_plus_one/2` and `errors/2` return the full lists. `queries/2` takes filters, applied after the read so `n_plus_one?` still sees every query: `callback:` (atom or string, compared as a string, never turned into an atom), `event:`, `span:` and `seq_from:` / `seq_to:` (inclusive); `callbacks/2` takes `callback:` and `event:`. `query_groups(target, by, opts)` groups the queries by `:caller`, `:origin`, `:callback` or `:sql` (options as `queries/2` plus `noise:`, default false: framework queries are left out; transaction statements always are): each group has `key` (nil stays nil), `count`, `total_us`, `n_plus_one` (its flagged queries) and `sql` (the first query's, cut to 160 bytes; nil for `:sql`, whose key is the cut SQL), most queries first, then most time. The `:callback` key is the owning LiveComponent or LiveView, the callback name and the quoted event (`DemoWeb.PageLive handle_event "withdraw"`), so two clicks, two views and two components stay apart; the request's own render (the dead render) adds ` (dead render)`, so it never merges with the connected mount; a query no LiveView owns keeps `request`. Query rows carry `owner` and `dead_render?` for it.
 - Each query also carries `caller` (the web-layer frame above the origin, ADR 08),
   `noise` (framework queries, ADR 08) and where it ran: `callback` and `event` of the
   `:callback` (else `:render`) event owning its `{sid, span}`; for a LiveView
@@ -75,7 +75,12 @@ Store, built for IEx and agents:
   for a request, `:request` (the plug pipeline, a controller). Briefs keep
   `callback` and `caller`. `summary.queries` counts, times and lists the queries
   without noise and adds `noise: %{count, total_us}`, so `compare/3` deltas ignore
-  it too; `markdown/2` adds one "framework queries not counted" sentence, and
+  it too. Each row also carries `transaction` (`:begin`, `:commit`, `:rollback` or nil,
+  ADR 08): `queries/2` keeps those rows, while `summary.queries` (counted apart in
+  `transactions: %{count, total_us}`), `callbacks`' `queries` and `query_us`,
+  `heaviest`, `unattributed`, the inferred callbacks and `query_groups` leave them out;
+  a failed one is still in `errors`. `markdown/2` adds one "framework queries not
+  counted" sentence, one for transaction statements, and
   `Callback` and `Caller` columns to the slowest queries (the caller only where it
   differs from the origin).
 - LiveView emits no telemetry for `handle_info`, so a query of a `:live_view`

@@ -95,5 +95,71 @@ defmodule PhoenixDevToolbar.QueryFramesTest do
       assert QueryFrames.noise(%{sql: "SELECT 1", stacktrace: @policy_stack}) == nil
       assert QueryFrames.noise(%{sql: "SELECT 1", stacktrace: []}) == nil
     end
+
+    test "a transaction statement from framework frames only is not framework noise" do
+      data = %{sql: "commit", stacktrace: ["gen_server.erl:1: :gen_server.call/3"]}
+
+      assert QueryFrames.noise(data) == nil
+      assert QueryFrames.transaction(data) == :commit
+    end
+
+    test "a CheckRepoStatus transaction statement stays noise, never both" do
+      data = %{
+        sql: "begin",
+        stacktrace: ["lib/x.ex:1: Phoenix.Ecto.CheckRepoStatus.call/2"]
+      }
+
+      assert QueryFrames.noise(data) == "check_repo_status"
+      assert QueryFrames.transaction(data) == nil
+    end
+  end
+
+  describe "transaction/1" do
+    test "the words Ecto logs and the statements an adapter or the host may run" do
+      for {kind, statements} <- [
+            begin: [
+              "begin",
+              "BEGIN",
+              " Begin ; ",
+              "BEGIN TRANSACTION",
+              "BEGIN IMMEDIATE",
+              "BEGIN IMMEDIATE TRANSACTION",
+              "BEGIN EXCLUSIVE TRANSACTION",
+              "BEGIN DEFERRED",
+              "BEGIN WORK",
+              "START TRANSACTION",
+              "BEGIN ISOLATION LEVEL SERIALIZABLE",
+              "START TRANSACTION READ ONLY"
+            ],
+            commit: ["commit", "COMMIT;", "COMMIT TRANSACTION", "commit work\n"],
+            rollback: ["rollback", "ROLLBACK", "ROLLBACK TRANSACTION;", "ROLLBACK WORK"]
+          ],
+          sql <- statements do
+        assert {sql, QueryFrames.transaction(%{sql: sql})} == {sql, kind}
+      end
+    end
+
+    test "nil for savepoints and statements merely containing the word" do
+      for sql <- [
+            "SAVEPOINT x",
+            "ROLLBACK TO SAVEPOINT x",
+            "ROLLBACK TO SAVEPOINT x;RELEASE SAVEPOINT x",
+            "RELEASE SAVEPOINT x",
+            "SELECT 'begin'",
+            "SELECT * FROM commits",
+            "BEGIN; SELECT 1",
+            "COMMIT PREPARED 'x'",
+            "beginning",
+            ""
+          ] do
+        assert {sql, QueryFrames.transaction(%{sql: sql})} == {sql, nil}
+      end
+    end
+
+    test "never raises on a missing or odd sql" do
+      for data <- [%{}, %{sql: nil}, %{sql: :begin}, %{sql: <<255, 254>>}] do
+        assert QueryFrames.transaction(data) == nil
+      end
+    end
   end
 end

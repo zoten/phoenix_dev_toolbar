@@ -64,17 +64,26 @@ defmodule PhoenixDevToolbar.Components do
   attr :target, :any, default: nil, doc: "the Ecto tab component, for the EXPLAIN button"
 
   def query_row(assigns) do
-    assigns = assign(assigns, :noise, QueryFrames.noise(assigns.event.data))
+    assigns =
+      assign(assigns,
+        noise: QueryFrames.noise(assigns.event.data),
+        transaction: QueryFrames.transaction(assigns.event.data)
+      )
 
     ~H"""
     <li
       id={@id}
-      class={["pdt-row", failed?(@event) && "pdt-row--error", @noise && "pdt-row--noise"]}
+      class={[
+        "pdt-row",
+        failed?(@event) && "pdt-row--error",
+        (@noise || @transaction) && "pdt-row--noise"
+      ]}
       {row_attrs("query", @event,
         "data-pdt-source": @event.data.source,
         "data-pdt-error": failed?(@event),
         "data-pdt-n-plus-one": @event.data[:n_plus_one?] == true,
-        "data-pdt-noise": @noise
+        "data-pdt-noise": @noise,
+        "data-pdt-transaction": @transaction && Atom.to_string(@transaction)
       )}
     >
       <div class="pdt-row__head">
@@ -93,6 +102,14 @@ defmodule PhoenixDevToolbar.Components do
           title="A framework query (such as Phoenix.Ecto.CheckRepoStatus, run on every dev request): left out of the query count"
         >
           framework<span class="pdt-sr-only">: A framework query (such as Phoenix.Ecto.CheckRepoStatus, run on every dev request): left out of the query count</span>
+        </span>
+        <span
+          :if={@transaction}
+          id={"pdt-transaction-#{@event.seq}"}
+          class="pdt-tag"
+          title="Transaction control (begin, commit or rollback): left out of the query count"
+        >
+          transaction<span class="pdt-sr-only">: Transaction control (begin, commit or rollback): left out of the query count</span>
         </span>
         <span
           :if={@event.data[:n_plus_one?]}

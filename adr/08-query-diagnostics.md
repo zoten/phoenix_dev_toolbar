@@ -64,6 +64,18 @@ an optional dependency (hosts without it are unaffected) used by the harness and
 `Code.ensure_loaded?/1`: one end to end test runs its real queries through the panel
 and `Report`.
 
+**Transaction control**. Ecto emits query telemetry for `begin`, `commit` and
+`rollback`: `sql` is that word, with no source (DBConnection logs its own action name,
+and a commit that could not commit as `rollback`). `QueryFrames.transaction/1` is
+`:begin`, `:commit` or `:rollback` when the whole statement is one of them (any case, a
+trailing `;`, and the longer forms such as `BEGIN IMMEDIATE` or `START TRANSACTION` an
+adapter or the host may run), nil otherwise, savepoints included, so a query that only
+contains the word is a query. Such a statement is not a query: the N+1 detector ignores
+it, and it is left out of the badge's count and time and of `Report`'s counts (ADR 13).
+The rows stay (queries, export, the tab, dimmed with a `transaction` tag), and a failed
+one is still a failure. It is never `framework` noise: only a `CheckRepoStatus` frame
+makes it noise, and then it is noise and not `transaction`, so it is counted once.
+
 **EXPLAIN** (`PhoenixDevToolbar.Explain`).
 - Capture, in `collect/3` (the host process): a query whose SQL starts with `SELECT`
   or `WITH` (after whitespace and comments) and is stored whole (8 KB, ADR 03) keeps
@@ -95,7 +107,8 @@ and `Report`.
 
 **Filter** (`PhoenixDevToolbar.QueryTags`, pure; the row under the export form).
 - One toggle chip per source table of the page (sorted, at most 50; the rest are counted
-  and stay shown), then `no source`, `framework` and `task`, each with its page count, plus
+  and stay shown), then `no source`, `framework`, `transaction` (a transaction statement has this tag
+  instead of `no source`) and `task`, each with its page count, plus
   `all` and `none`. Everything starts shown; a query is hidden when any of its tags is off.
   A counter shows `N of M shown`.
 - View only: the toolbar badge, the N+1 list, the export and the report API stay unfiltered.

@@ -26,7 +26,8 @@ defmodule PhoenixDevToolbar.Plugins.Ecto do
   first frame of a module matching `caller_modules:` or of a LiveView callback
   (`mount/3`, `handle_event/3`, `on_mount/4`, ...), else the frame after the
   origin. `Phoenix.Ecto.CheckRepoStatus` queries (`schema_migrations`) are
-  tagged as framework noise and left out of the counts.
+  tagged as framework noise and left out of the counts, as are transaction
+  statements (`begin`, `commit`, `rollback`), counted apart.
   `ecto_sql` is an optional dependency: without it this plugin attaches to nothing.
   """
 
@@ -157,13 +158,14 @@ defmodule PhoenixDevToolbar.Plugins.Ecto do
       slowest_us: 0,
       failed: 0,
       noise: 0,
+      transactions: 0,
       n_plus_one: NPlusOne.new(n_plus_one(config))
     }
 
   @impl PhoenixDevToolbar.Plugin
   def summary_add(summary, %Event{kind: :query, duration: duration, data: data} = event) do
     {n_plus_one, _result} = NPlusOne.add(summary.n_plus_one, event)
-    add_query(%{summary | n_plus_one: n_plus_one}, QueryFrames.noise(data), duration || 0, data)
+    add_query(%{summary | n_plus_one: n_plus_one}, kind(data), duration || 0, data)
   end
 
   def summary_add(summary, %Event{kind: :n_plus_one_cleared} = event) do
@@ -173,8 +175,17 @@ defmodule PhoenixDevToolbar.Plugins.Ecto do
 
   def summary_add(summary, %Event{}), do: summary
 
-  # Framework queries (CheckRepoStatus) are counted apart (ADR 08).
-  defp add_query(summary, nil, duration, data) do
+  defp kind(data) do
+    cond do
+      QueryFrames.transaction(data) != nil -> :transaction
+      QueryFrames.noise(data) != nil -> :noise
+      true -> :query
+    end
+  end
+
+  # Framework queries (CheckRepoStatus) and transaction statements are counted
+  # apart (ADR 08). A failed statement still marks the badge.
+  defp add_query(summary, :query, duration, data) do
     %{
       summary
       | queries: summary.queries + 1,
@@ -184,8 +195,14 @@ defmodule PhoenixDevToolbar.Plugins.Ecto do
     }
   end
 
-  defp add_query(summary, _noise, _duration, _data),
+  defp add_query(summary, :noise, _duration, _data),
     do: Map.update(summary, :noise, 1, &(&1 + 1))
+
+  defp add_query(summary, :transaction, _duration, data) do
+    summary
+    |> Map.update(:transactions, 1, &(&1 + 1))
+    |> Map.update!(:failed, &(&1 + failed(data)))
+  end
 
   @impl PhoenixDevToolbar.Plugin
   def badges(%{queries: queries, db_us: db_us, failed: failed} = summary) do
@@ -193,20 +210,26 @@ defmodule PhoenixDevToolbar.Plugins.Ecto do
 
     badge =
       %{id: "ecto-queries", text: text, level: queries_level(failed)}
-      |> noise_title(Map.get(summary, :noise, 0))
+      |> not_counted_title(Map.get(summary, :noise, 0), Map.get(summary, :transactions, 0))
 
     [badge | n_plus_one_badge(summary)]
   end
 
-  defp noise_title(badge, 0), do: badge
+  defp not_counted_title(badge, noise, transactions) do
+    case Enum.reject([noise_part(noise), transaction_part(transactions)], &is_nil/1) do
+      [] -> badge
+      parts -> Map.put(badge, :title, "Plus #{Enum.join(parts, " and ")} not counted")
+    end
+  end
 
-  defp noise_title(badge, noise),
-    do:
-      Map.put(
-        badge,
-        :title,
-        "Plus #{noise} framework #{noun(noise)} (such as Phoenix.Ecto.CheckRepoStatus) not counted"
-      )
+  defp noise_part(0), do: nil
+
+  defp noise_part(noise),
+    do: "#{noise} framework #{noun(noise)} (such as Phoenix.Ecto.CheckRepoStatus)"
+
+  defp transaction_part(0), do: nil
+  defp transaction_part(1), do: "1 transaction statement (begin, commit, rollback)"
+  defp transaction_part(n), do: "#{n} transaction statements (begin, commit, rollback)"
 
   defp n_plus_one_badge(%{n_plus_one: n_plus_one}) do
     case NPlusOne.detected(n_plus_one) do

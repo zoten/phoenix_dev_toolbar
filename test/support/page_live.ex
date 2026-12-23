@@ -35,6 +35,15 @@ defmodule DemoWeb.PageLive do
     {:noreply, socket}
   end
 
+  # `count` transactions on the SQLite test repo, one query each (ADR 08).
+  def handle_event("transactions", %{"sql" => sql, "count" => count}, socket) do
+    for _n <- 1..count do
+      {:ok, _} = DemoWeb.SQLiteRepo.transaction(fn -> DemoWeb.SQLiteRepo.query!(sql, [1]) end)
+    end
+
+    {:noreply, socket}
+  end
+
   # The span Oban.Engine.insert_job/3 emits in the inserting process
   # (deps/oban/lib/oban/engine.ex, with_span/4), for the Oban example plugin.
   def handle_event("enqueue", %{"worker" => worker, "queue" => queue}, socket) do

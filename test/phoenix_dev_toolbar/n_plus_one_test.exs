@@ -46,6 +46,15 @@ defmodule PhoenixDevToolbar.NPlusOneTest do
              NPlusOne.groups(state)
   end
 
+  test "transaction statements change nothing" do
+    events = for sql <- ~w(begin commit rollback), _n <- 1..6, do: query(sql)
+
+    {results, state} = fold(NPlusOne.new(3), events)
+
+    assert Enum.uniq(results) == [:ok]
+    assert state == NPlusOne.new(3)
+  end
+
   test "repetitions across spans or sessions are not an N+1" do
     events =
       for(span <- 1..5, do: query("SELECT u", span: span)) ++

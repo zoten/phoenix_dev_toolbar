@@ -56,7 +56,7 @@ defmodule PhoenixDevToolbar.Report.Markdown do
     """
     ## Queries
 
-    #{count(queries.count, "query", "queries")}#{failed}, #{ms(queries.total_us) || "0 ms"}.#{noise(queries)}
+    #{count(queries.count, "query", "queries")}#{failed}, #{ms(queries.total_us) || "0 ms"}.#{noise(queries)}#{transactions(queries)}
 
     ## Callbacks and renders
 
@@ -71,6 +71,12 @@ defmodule PhoenixDevToolbar.Report.Markdown do
       " Plus #{count(n, "framework query", "framework queries")} (such as Phoenix.Ecto.CheckRepoStatus) not counted."
 
   defp noise(_queries), do: ""
+
+  defp transactions(%{transactions: %{count: n}}) when n > 0,
+    do:
+      " Plus #{count(n, "transaction statement", "transaction statements")} (begin, commit, rollback) not counted."
+
+  defp transactions(_queries), do: ""
 
   defp count(1, singular, _plural), do: "1 #{singular}"
   defp count(n, _singular, plural), do: "#{n} #{plural}"

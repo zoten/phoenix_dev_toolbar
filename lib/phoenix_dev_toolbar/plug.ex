@@ -66,7 +66,7 @@ defmodule PhoenixDevToolbar.Plug do
   | `#pdt-panel` | `data-pdt-root` (root sid), `data-pdt-sids` (comma separated) |
   | tab section | `data-pdt-tab` (plugin id); hidden tabs are in the DOM too |
   | every event row | `data-pdt-row`, `data-pdt-sid`, `data-pdt-seq`, `data-pdt-duration-us` |
-  | `query` row | `data-pdt-source`, `data-pdt-error`, `data-pdt-n-plus-one` |
+  | `query` row | `data-pdt-source`, `data-pdt-error`, `data-pdt-n-plus-one`, `data-pdt-transaction` (`begin`, `commit` or `rollback`) |
   | `n-plus-one` row | `data-pdt-count`, `data-pdt-callbacks` |
   | `callback` row | `data-pdt-callback`, `data-pdt-event`, `data-pdt-error` |
   | `render` row | `data-pdt-error` |

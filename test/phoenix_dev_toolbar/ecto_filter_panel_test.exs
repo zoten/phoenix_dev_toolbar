@@ -40,7 +40,7 @@ defmodule PhoenixDevToolbar.EctoFilterPanelTest do
     assert has_element?(panel, chip("source:users") <> "[aria-pressed=true]", "2")
     assert has_element?(panel, chip("source:posts") <> "[aria-pressed=true]", "1")
     assert has_element?(panel, chip("flag:framework") <> "[aria-pressed=true]")
-    assert has_element?(panel, chip("flag:no_source") <> "[aria-pressed=true]")
+    assert has_element?(panel, chip("flag:transaction") <> "[aria-pressed=true]")
     assert has_element?(panel, "#pdt-ecto-filter-count", "5 of 5 shown")
     assert length(query_row_seqs(panel)) == 5
   end

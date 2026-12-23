@@ -6,6 +6,8 @@ defmodule PhoenixDevToolbar.ReportTest do
   import PhoenixDevToolbar.EnvHelpers
   import PhoenixDevToolbar.ReportFixtures
 
+  alias PhoenixDevToolbar.Event
+  alias PhoenixDevToolbar.Plugins.Ecto, as: EctoPlugin
   alias PhoenixDevToolbar.Report
   alias PhoenixDevToolbar.Report.Markdown
   alias PhoenixDevToolbar.Store
@@ -485,6 +487,94 @@ defmodule PhoenixDevToolbar.ReportTest do
       md = Report.markdown(s.sid)
       assert md =~ "1 query, 0.1 ms. Plus 2 framework queries"
       refute md =~ "schema_migrations"
+    end
+  end
+
+  describe "transaction statements" do
+    defp control(session, sql, opts \\ []) do
+      opts = Keyword.merge([sql: sql, source: nil, stacktrace: [], us: 50], opts)
+      query(session, opts)
+    end
+
+    test "are kept in queries/2 with their kind and counted apart in summary/2" do
+      root = session(:request, path: "/users")
+      live = session(:live_view, path: "/users", parent: root.sid, view: DemoWeb.PageLive)
+      callback(live, :handle_event, span: 2, event: "save")
+      control(live, "begin", span: 2)
+      query(live, span: 2, us: 100)
+      control(live, "commit", span: 2, us: 900)
+      control(live, "begin", span: 3)
+      query(live, span: 3, us: 100)
+      control(live, "rollback", span: 3)
+
+      assert [:begin, nil, :commit, :begin, nil, :rollback] ==
+               root.sid |> Report.queries() |> Enum.map(& &1.transaction)
+
+      summary = Report.summary(root.sid)
+
+      assert %{count: 2, total_us: 200, slowest: slowest, transactions: transactions} =
+               summary.queries
+
+      assert Enum.map(slowest, & &1.duration_us) == [100, 100]
+      assert transactions == %{count: 4, total_us: 1050}
+
+      assert %{queries: 1, query_us: 100} =
+               root.sid |> Report.callbacks() |> Enum.find(&(&1.callback == :handle_event))
+
+      assert %{queries: 1, query_us: 100} = summary.callbacks.heaviest
+      assert %{count: 1, total_us: 100} = summary.unattributed
+
+      assert [%{key: "SELECT * FROM users WHERE id = ?", count: 2}] =
+               Report.query_groups(root.sid, :sql)
+
+      assert [%{count: 2}] = Report.query_groups(root.sid, :sql, noise: true)
+    end
+
+    test "alone make no inferred callback, and repeated make no N+1" do
+      s = session(:live_view, path: "/users", view: DemoWeb.PageLive)
+      for _ <- 1..6, sql <- ["begin", "commit"], do: control(s, sql, span: 2)
+
+      assert Report.callbacks(s.sid) == []
+      assert Report.n_plus_one(s.sid, threshold: 5) == []
+      assert %{count: 0, origins: []} = Report.summary(s.sid).unattributed
+      refute Enum.any?(Report.queries(s.sid), & &1.n_plus_one?)
+    end
+
+    test "a failed one is still an error, and the Markdown says how many were left out" do
+      s = session(:request, path: "/users")
+      control(s, "begin")
+      query(s, us: 100)
+      control(s, "rollback", result: {:error, "connection lost"})
+
+      summary = Report.summary(s.sid)
+      assert %{count: 1, failed: 0} = summary.queries
+      assert [%{source: :ecto, message: "connection lost"}] = summary.errors
+
+      assert Report.markdown(s.sid) =~
+               "1 query, 0.1 ms. Plus 2 transaction statements (begin, commit, rollback) not counted."
+    end
+
+    test "are counted apart in the badge, a failed one still marking it" do
+      event = fn sql, result ->
+        data = %{sql: sql, stacktrace: [], result: result}
+        %{Event.new(:ecto, :query, data) | duration: 50, sid: "a", span: 1}
+      end
+
+      events = [
+        event.("begin", {:ok, 0}),
+        event.("SELECT 1", {:ok, 1}),
+        event.("commit", {:error, "boom"})
+      ]
+
+      summary =
+        Enum.reduce(events, EctoPlugin.summary_init(%{}), &EctoPlugin.summary_add(&2, &1))
+
+      assert %{queries: 1, db_us: 50, slowest_us: 50, failed: 1, transactions: 2} = summary
+
+      assert [%{id: "ecto-queries", text: "1 query · " <> _, level: :error, title: title}] =
+               EctoPlugin.badges(summary)
+
+      assert title == "Plus 2 transaction statements (begin, commit, rollback) not counted"
     end
   end
 

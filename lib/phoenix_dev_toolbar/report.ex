@@ -137,7 +137,13 @@ defmodule PhoenixDevToolbar.Report do
   `noise` tags a framework query: `"check_repo_status"` for
   `Phoenix.Ecto.CheckRepoStatus` (the `schema_migrations` checks of every dev
   request), `"framework"` when no stacktrace frame is outside the framework.
-  `summary/2` leaves them out of its counts. `n_plus_one?` marks the query
+  `summary/2` leaves them out of its counts.
+
+  `transaction` is `:begin`, `:commit` or `:rollback` for that transaction
+  control statement (Ecto reports them as queries), nil otherwise, savepoints
+  included. `queries/2` keeps them; every query count and time, the N+1
+  detector, the inferred callbacks and `query_groups/3` leave them out. A
+  failed one is still in `errors/2`. `n_plus_one?` marks the query
   that reached the N+1 threshold and every repetition after it, as the Ecto
   tab does.
   """
@@ -161,6 +167,7 @@ defmodule PhoenixDevToolbar.Report do
           owner: String.t() | nil,
           dead_render?: boolean(),
           noise: String.t() | nil,
+          transaction: :begin | :commit | :rollback | nil,
           stacktrace: [String.t()],
           n_plus_one?: boolean()
         }
@@ -179,7 +186,7 @@ defmodule PhoenixDevToolbar.Report do
   @typedoc """
   One LiveView or LiveComponent callback (`:mount`, `:handle_params`,
   `:handle_event`, `:handle_info`, `:update`, ...). `queries` and `query_us`
-  count the queries run in it, its tasks included. `changes` is the assigns
+  count the queries run in it, its tasks included, transaction statements not. `changes` is the assigns
   diff it produced (see `t:PhoenixDevToolbar.Truncate.changes/0`).
 
   LiveView emits no telemetry for `handle_info`, so `inferred: true` entries
@@ -432,7 +439,8 @@ defmodule PhoenixDevToolbar.Report do
   briefs unless `summary/2` got `verbose: true`.
   `dropped` and `trimmed` add up the events lost to the caps.
   `queries` leaves out framework noise (see `t:query/0`), counted apart in
-  `queries.noise`. `callbacks` counts real callbacks only. `unattributed` counts the queries of
+  `queries.noise`, and transaction statements, counted apart in
+  `queries.transactions` (see `t:query/0`). `callbacks` counts real callbacks only. `unattributed` counts the queries of
   LiveView sessions that no callback or render owns (usually `handle_info` or
   PubSub reloads), with its top #{@unattributed_origins} `origins` by time.
   `callbacks.heaviest` is the real callback with the most counted (noise free)
@@ -449,7 +457,8 @@ defmodule PhoenixDevToolbar.Report do
             failed: non_neg_integer(),
             total_us: non_neg_integer(),
             slowest: [query_brief() | query()],
-            noise: tally()
+            noise: tally(),
+            transactions: tally()
           },
           n_plus_one: [n_plus_one()],
           unattributed: %{
@@ -583,7 +592,11 @@ defmodule PhoenixDevToolbar.Report do
       {[first | _] = sessions, events} ->
         owners = owners(events, sessions)
         places = places(events, sessions)
-        {noise, queries} = events |> queries_of(owners, places, threshold(opts)) |> noise()
+
+        {control, rows} =
+          events |> queries_of(owners, places, threshold(opts)) |> transactions()
+
+        {noise, queries} = noise(rows)
         callbacks = callbacks_of(events)
         orphans = orphans_of(events, sessions)
         renders = for %Event{plugin: :live_view, kind: :render} = event <- events, do: event
@@ -598,7 +611,8 @@ defmodule PhoenixDevToolbar.Report do
             failed: Enum.count(queries, &(&1.error != nil)),
             total_us: total(queries),
             slowest: queries |> slowest() |> Enum.map(&brief.(&1, @query_brief)),
-            noise: %{count: length(noise), total_us: total(noise)}
+            noise: %{count: length(noise), total_us: total(noise)},
+            transactions: %{count: length(control), total_us: total(control)}
           },
           n_plus_one: n_plus_one_of(events, places, threshold(opts)),
           unattributed: unattributed(orphans, owners),
@@ -693,11 +707,12 @@ defmodule PhoenixDevToolbar.Report do
   render adds `(dead render)`, so it stays apart from the connected mount) or `:sql` (the SQL cut
   to #{@sql_preview} bytes). Options are those of `queries/2`, filters
   included, plus `noise:` (default false: framework queries are left out).
+  Transaction statements are always left out.
   See `t:query_group/0`.
   """
   @spec query_groups(target(), group_by(), [query_groups_opt()]) :: [query_group()]
   def query_groups(target, by, opts \\ []) when by in @group_keys do
-    rows = queries(target, opts)
+    {_control, rows} = target |> queries(opts) |> transactions()
 
     rows
     |> maybe_reject_noise(Keyword.get(opts, :noise, false))
@@ -1058,6 +1073,7 @@ defmodule PhoenixDevToolbar.Report do
         owner: module_name(place.component || place.view),
         dead_render?: dead_render?(places, event.sid, place),
         noise: QueryFrames.noise(data),
+        transaction: QueryFrames.transaction(data),
         stacktrace: stacktrace,
         n_plus_one?: MapSet.member?(flagged, event.seq)
       }
@@ -1066,6 +1082,16 @@ defmodule PhoenixDevToolbar.Report do
 
   defp dead_render?(%{sessions: sessions}, sid, place) do
     match?(%{^sid => {:request, _view}}, sessions) and place.callback != :request
+  end
+
+  # {transaction statements, the rest}: control statements are not queries.
+  defp transactions(queries), do: Enum.split_with(queries, &(&1.transaction != nil))
+
+  # The query events counts and times are made of (transaction statements not).
+  defp counted_queries(events) do
+    for %Event{plugin: :ecto, kind: :query, data: data} = event <- events,
+        QueryFrames.transaction(data) == nil,
+        do: event
   end
 
   # {noise, counted}: framework queries are counted apart.
@@ -1227,7 +1253,7 @@ defmodule PhoenixDevToolbar.Report do
           into: MapSet.new(),
           do: {event.sid, event.span}
 
-    for %Event{plugin: :ecto, kind: :query} = event <- events,
+    for event <- counted_queries(events),
         MapSet.member?(live, event.sid),
         not MapSet.member?(owned, {event.sid, event.span}),
         do: event
@@ -1340,7 +1366,7 @@ defmodule PhoenixDevToolbar.Report do
   end
 
   defp query_time_by_span(events) do
-    for %Event{plugin: :ecto, kind: :query} = event <- events, reduce: %{} do
+    for event <- counted_queries(events), reduce: %{} do
       acc ->
         Map.update(acc, {event.sid, event.span}, {1, event.duration || 0}, fn {n, us} ->
           {n + 1, us + (event.duration || 0)}
