@@ -35,8 +35,8 @@ navigation.
   client events, in arrival order. Reset on live navigation. With
   `trace_messages:` ([ADR 19](./19-message-tracing.md)), each traced `handle_info`
   and `handle_async` is a row among them (tag, duration, query count, `skipped`,
-  crashed), and a profiler line per callback and tag (the tags count against the
-  100 keys). Its events have their own plugin id, routed to this tab
+  crashed), and a profiler line per callback, nested LiveView or component, and tag (at
+  most 50 of the 100 keys, so broadcasts never push the callbacks into `other`). Its events have their own plugin id, routed to this tab
   (`Shell.tab_id/1`). The query count is joined from a Store read made only when
   a delivery holds messages (ADR 13); a reload of the tab orders the rows by the
   events' time, since a message is stored after it ran.

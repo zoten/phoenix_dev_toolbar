@@ -89,9 +89,10 @@ Store, built for IEx and agents:
   query at most one of them when all of this holds: no `:callback` or `:render`
   event owns its `{sid, span}`; the message's process ran it (`hd(pids)`), or is the
   direct caller of the process that did; and `[at - duration, at]` of the query lies
-  in that of the message, within 50 µs (both ends use the same monotonic clock; on
+  in that of the message, within 2 µs (both ends use the same monotonic clock; on
   real messages a query started at least 9 µs after its message and ended at least
-  3 µs before it returned, so 50 µs only covers truncation). A child process is
+  3 µs before it returned, so this only covers truncation, and the messages of a burst
+  are about as far apart). A child process is
   refused when it is a `start_async`/`assign_async` task (`live_async?`, ADR 02),
   which can run all through an unrelated message, or when it queried before the
   message started. A longer caller chain may go through such a task and is refused
@@ -99,13 +100,14 @@ Store, built for IEx and agents:
   messages and searches them (500 messages by 500 queries is no nested scan).
 - Each message is a callback entry (`callback: :handle_info | :handle_async`,
   `inferred: false`, `duration_us`, `queries`, `query_us`, `message`, `component`,
-  `view` of the session, `error: "crashed"`, `span: nil`); every other entry has
+  `view` of the LiveView that handled it, nested ones included, `error: "crashed"`, `span: nil`); every other entry has
   `message: nil`. With messages the entries are ordered by `at`, since the tracer
   stores a message after later events may have been. `queries/2` rows name their
   message in `callback` and `message`; `query_groups(:callback)` keys on it;
-  `summary.callbacks` counts messages (`messages` says how many), and `slowest`,
+  `summary.callbacks` counts messages (`messages` says how many, `messages_trimmed` how many were lost to their cap, which
+  `trimmed` leaves out), and `slowest`,
   `heaviest` and `unattributed` follow. `compare` warns when only one side has
-  messages. A crash in a message is not listed by `errors/2`.
+  messages, or when one trimmed some. A crash in a message is not listed by `errors/2`.
 - A query of a `:live_view`
   session whose `{sid, span}` no `:callback` or `:render` event owns, and that no
   message holds, is
@@ -189,12 +191,16 @@ Store, built for IEx and agents:
   5. a task or process that is not the event's was running (above);
   6. the next event closed the window;
   7. a task of the event is alive, or a LiveView is not idle;
-  8. the page polls: the 30 s cap, or not settled while active without a pause for more
+  8. the event ran with tracing on and a task it started has no traced `handle_async`
+     (rate limited, trimmed, a pause, not stored yet): its queries may be missing. The
+     event stores `async_traced?` for this. A component removed before its task ended
+     never gets one, so such an event stays unusable;
+  9. the page polls: the 30 s cap, or not settled while active without a pause for more
      than 10 s, so a caller is not told to wait for what never settles;
-  9. something ran after the silence that closed the window, before the next event:
+  10. something ran after the silence that closed the window, before the next event:
      within 10 s of the window's end, or at any distance when the event started tasks or
      a callback of the window left a new one in flight;
-  10. `quiet_ms` has not passed.
+  11. `quiet_ms` has not passed.
 
   The pure rules live in the internal `Report.Interaction`, the check in `Report.Idle`.
 - A target is a sid, a session map or a list of sids. A request target includes

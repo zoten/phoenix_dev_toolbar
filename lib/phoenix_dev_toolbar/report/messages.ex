@@ -15,12 +15,12 @@ defmodule PhoenixDevToolbar.Report.Messages do
   # time offset for a message, `System.system_time/1` for a query. A query's `at`
   # is read in its telemetry handler, after it ran and before the handler
   # returns, so its interval sits a little late of the real one: inside the
-  # message at the start, and before the message's return at the end. What is
-  # left is the truncation to microseconds. Measured on real messages, a query
-  # started at least 9 us after its message and ended at least 3 us before it
-  # returned: 50 us covers rounding with a margin, and is too small to take in a
-  # neighbour's query.
-  @tolerance_us 50
+  # message at the start, and before the message's return at the end. Measured
+  # on real messages, a query started at least 9 us after its message and ended
+  # at least 3 us before it returned. What is left is the truncation to
+  # microseconds, and no more: messages of a burst are about 2 us apart, and a
+  # neighbour that was not recorded cannot claim its own query.
+  @tolerance_us 2
 
   @doc "The tolerance of the containment, in microseconds."
   @spec tolerance_us() :: pos_integer()
@@ -102,13 +102,14 @@ defmodule PhoenixDevToolbar.Report.Messages do
     end
   end
 
-  # The last message started at or before the query, or the one before it (at
-  # the boundary of two): the one holding it exactly, else within the tolerance.
+  # The last message started at or before the query, or its neighbours (at the
+  # boundary of two): the one holding it exactly, else within the tolerance.
   defp containing(messages, query) do
-    last = last_started(messages, start(query) + @tolerance_us, 0, tuple_size(messages) - 1)
+    size = tuple_size(messages)
+    last = last_started(messages, start(query), 0, size - 1)
 
     candidates =
-      for index <- [last, last - 1], index >= 0, do: elem(messages, index)
+      for index <- [last, last - 1, last + 1], index in 0..(size - 1), do: elem(messages, index)
 
     Enum.find(candidates, &contains?(&1, query, 0)) ||
       Enum.find(candidates, &contains?(&1, query, @tolerance_us))

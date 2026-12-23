@@ -79,6 +79,8 @@ defmodule DemoWeb.InteractionLive do
     {:noreply, start_async(socket, :load, fn -> wait() end)}
   end
 
+  def handle_event("cancel", _params, socket), do: {:noreply, cancel_async(socket, :load)}
+
   # A task whose handle_async starts another one.
   def handle_event("chain", _params, socket),
     do: {:noreply, start_async(socket, :chain, fn -> query("first_task") end)}

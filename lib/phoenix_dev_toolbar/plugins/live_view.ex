@@ -51,6 +51,7 @@ defmodule PhoenixDevToolbar.Plugins.LiveView do
   alias PhoenixDevToolbar.Context
   alias PhoenixDevToolbar.Event
   alias PhoenixDevToolbar.LiveViewCompat
+  alias PhoenixDevToolbar.MessageTracer
   alias PhoenixDevToolbar.Truncate
 
   @lv [:phoenix, :live_view]
@@ -211,6 +212,8 @@ defmodule PhoenixDevToolbar.Plugins.LiveView do
       async_running: running,
       async_pids: pids,
       async_refs: refs,
+      # Each of them is then due a traced `handle_async` (ADR 13).
+      async_traced?: MessageTracer.tracing?(),
       async_more: LiveViewCompat.async_overflow?(socket)
     }
   end

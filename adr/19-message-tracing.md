@@ -51,13 +51,13 @@ key (an atom, a tuple's first atom, or the first atom of a list, as
 `assign_async` passes).
 
 **Processes.** `Tracker.adopt/2` casts the pid and sid of every tracked LiveView,
-nested ones included, the toolbar's own never, after reading one
-`:persistent_term` that is set only while a session is up. At most 20 are traced:
+nested ones included, with its module, the toolbar's own never, after reading one
+`:persistent_term` that is set only while a session is up or paused. At most 20 are traced:
 the oldest leaves. Each is monitored.
 
 **Events.** A call and its `return_to` make one event, under the reserved plugin
 id `:live_view_message`, `kind: :message`. `at` is its end, `duration` its time,
-`span` is nil. Data: `callback` (`:handle_info` or `:handle_async`), `message`,
+`span` is nil. Data: `view`, `nested?`, `callback` (`:handle_info` or `:handle_async`), `message`,
 `pid`, `component`, `async_ref`, `async_kind`, `crashed?`, `skipped` (this
 process's messages not recorded since its last event). The `handle_event` that
 started a task stores its ref in `async_refs`
@@ -118,7 +118,9 @@ processes pay nothing.
 
 The message events share the session's 2000 events with everything else, at most 500
 of them. A busy page keeps few seconds of messages: at 50 a second, 500 are 10 s. The
-queries of a trimmed message read as inferred again.
+queries of a trimmed message read as inferred again, `summary.callbacks.messages_trimmed`
+counts them, and an event whose own `handle_async` was lost is not `usable`
+([ADR 13](./13-report-read-api.md)).
 
 ## Open limits
 

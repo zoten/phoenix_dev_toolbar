@@ -512,6 +512,7 @@ defmodule PhoenixDevToolbar.Report do
           callbacks: %{
             count: non_neg_integer(),
             messages: non_neg_integer(),
+            messages_trimmed: non_neg_integer(),
             total_us: non_neg_integer(),
             slowest: [callback_brief() | callback()],
             heaviest: heaviest_callback() | nil
@@ -718,7 +719,7 @@ defmodule PhoenixDevToolbar.Report do
 
         {noise, queries} = noise(rows)
         joined = places.joined
-        callbacks = callbacks_of(events, sessions, joined)
+        callbacks = callbacks_of(events, joined)
         orphans = orphans_of(events, sessions, joined)
         renders = for %Event{plugin: :live_view, kind: :render} = event <- events, do: event
         brief = brief_fun(Keyword.get(opts, :verbose, false))
@@ -744,6 +745,7 @@ defmodule PhoenixDevToolbar.Report do
           callbacks: %{
             count: length(callbacks),
             messages: Enum.count(callbacks, &(&1.message != nil)),
+            messages_trimmed: messages_trimmed(sessions),
             total_us: total(callbacks),
             slowest: callbacks |> slowest() |> Enum.map(&brief.(&1, @callback_brief)),
             heaviest: heaviest(callbacks, queries, joined, brief)
@@ -952,7 +954,7 @@ defmodule PhoenixDevToolbar.Report do
 
     joined = Messages.join(events)
 
-    (callbacks_of(events, sessions, joined) ++ inferred_of(events, sessions, joined))
+    (callbacks_of(events, joined) ++ inferred_of(events, sessions, joined))
     |> in_order(Messages.messages(events))
     |> matching(opts, [:callback, :event])
   end
@@ -999,6 +1001,18 @@ defmodule PhoenixDevToolbar.Report do
       exited: exited,
       patterns: caller_patterns()
     )
+  end
+
+  # Traced messages past their own cap: not in the sessions' `trimmed` (ADR 19).
+  defp messages_trimmed(sessions) do
+    sessions
+    |> Enum.map(fn session ->
+      case Store.plugin_counts(session.sid) do
+        %{live_view_message: %{trimmed: trimmed}} -> trimmed
+        _none -> 0
+      end
+    end)
+    |> Enum.sum()
   end
 
   defp quiet_ms(quiet_ms) when is_integer(quiet_ms) and quiet_ms > 0, do: quiet_ms
@@ -1334,17 +1348,15 @@ defmodule PhoenixDevToolbar.Report do
   # Where a query ran: its traced message, else its span's owner.
   defp place(%Event{sid: sid, span: span, seq: seq, data: data}, %{joined: joined} = places) do
     case joined do
-      %{^seq => message} -> message_place(message, places)
+      %{^seq => message} -> message_place(message)
       _no_message -> place_of(sid, span, data[:caller?] == true, places)
     end
   end
 
-  defp message_place(%Event{sid: sid, seq: seq, data: data}, %{sessions: sessions}) do
-    {_kind, view} = Map.get(sessions, sid, {:live_view, nil})
-
+  defp message_place(%Event{seq: seq, data: data}) do
     %{
       seq: seq,
-      view: view,
+      view: data[:view],
       component: data[:component],
       callback: data.callback,
       event: nil,
@@ -1429,18 +1441,18 @@ defmodule PhoenixDevToolbar.Report do
 
     case traced do
       [] -> [ran_in_entry(entry, places)]
-      _messages -> ran_in_messages(traced, entry, places) ++ ran_in_rest(rest, entry, places)
+      _messages -> ran_in_messages(traced, entry, joined) ++ ran_in_rest(rest, entry, places)
     end
   end
 
   # Newest message first, as the spans are.
-  defp ran_in_messages(queries, %{sid: sid, span: span}, %{joined: joined} = places) do
+  defp ran_in_messages(queries, %{sid: sid, span: span}, joined) do
     queries
     |> Enum.group_by(&joined[&1.seq])
     |> Enum.sort_by(fn {message, _queries} -> -message.seq end)
     |> Enum.map(fn {message, own} ->
       message
-      |> message_place(places)
+      |> message_place()
       |> Map.merge(%{sid: sid, span: span, count: length(own)})
     end)
   end
@@ -1472,8 +1484,8 @@ defmodule PhoenixDevToolbar.Report do
   end
 
   # The real callbacks and the traced messages.
-  defp callbacks_of(events, sessions, joined),
-    do: real_callbacks_of(events) ++ messages_of(events, sessions, joined)
+  defp callbacks_of(events, joined),
+    do: real_callbacks_of(events) ++ messages_of(events, joined)
 
   defp real_callbacks_of(events) do
     db = query_time_by_span(events)
@@ -1504,9 +1516,7 @@ defmodule PhoenixDevToolbar.Report do
     end
   end
 
-  defp messages_of(events, sessions, joined) do
-    views = Map.new(sessions, &{&1.sid, &1.view})
-
+  defp messages_of(events, joined) do
     queries =
       events
       |> counted_queries()
@@ -1523,7 +1533,7 @@ defmodule PhoenixDevToolbar.Report do
         at: datetime(event.at),
         duration_us: event.duration,
         callback: data.callback,
-        view: views[event.sid],
+        view: data[:view],
         component: data[:component],
         id: nil,
         inferred: false,

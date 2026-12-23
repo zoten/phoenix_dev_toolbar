@@ -110,6 +110,7 @@ defmodule PhoenixDevToolbar.Report.Interaction do
       next?: walked.closed == :next,
       running?: Enum.any?(own, Keyword.fetch!(opts, :alive?)),
       idle?: Keyword.fetch!(opts, :idle?),
+      unrecorded?: unrecorded?(event, traced.own),
       exited?: exited?(opts, event, traced.all, start),
       polling?: walked.closed == :cap or (not quiet? and finish - walked.since > @polling_us),
       resumed?:
@@ -148,6 +149,15 @@ defmodule PhoenixDevToolbar.Report.Interaction do
       data.callback == :handle_async and MapSet.member?(refs, data.async_ref)
     end)
   end
+
+  # The tracer lost the `handle_async` of a task of the event (its limits, a
+  # pause), or has not stored it yet: its queries may be missing, or guesses.
+  defp unrecorded?(%Event{data: %{async_traced?: true, async_refs: refs}}, own) do
+    recorded = MapSet.new(own, & &1.data.async_ref)
+    Enum.any?(refs, &(not MapSet.member?(recorded, &1)))
+  end
+
+  defp unrecorded?(_event, _own), do: false
 
   defp within?(%Event{seq: seq}, joined, message_seqs) do
     case joined do
@@ -417,6 +427,11 @@ defmodule PhoenixDevToolbar.Report.Interaction do
 
   defp reason(%{idle?: false}),
     do: "The LiveView is busy or has async tasks in flight: read it again when they are done."
+
+  defp reason(%{unrecorded?: true}),
+    do:
+      "Message tracing has no record of the handle_async of a task this event started, so its " <>
+        "queries may be missing: read it again, then reload the page and trigger the event alone."
 
   defp reason(%{polling?: true}),
     do:

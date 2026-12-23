@@ -103,7 +103,9 @@ When the project's MCP config has the `phoenix-dev-toolbar` server
   `plugins` config (OTP 27+, opt-in, restart to apply), each `handle_info` and
   `handle_async` has its own row with `duration_us` and `message` (`:tick`,
   `{:saved, ...}`, a broadcast's event: a tag, never the content). The time
-  leaves out the render that follows.
+  leaves out the render that follows. Busy pages lose some (at most 50 a second per
+  LiveView): `callbacks.messages_trimmed` in `page_summary`, and `page_interaction`
+  is not `usable` when it lost one of the click's own.
 - Results are capped (60_000 bytes by default). A `truncated` result has
   `next_offset` and a `hint`: page with `offset: next_offset`, pass `max_bytes`
   (`0` = no cap, for a file), or narrow (filters, `group_by`, lower `limit`, no

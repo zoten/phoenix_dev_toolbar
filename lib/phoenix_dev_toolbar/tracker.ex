@@ -115,7 +115,7 @@ defmodule PhoenixDevToolbar.Tracker do
 
   defp adopt(info, sid) do
     Attribution.track(sid)
-    MessageTracer.watch(self(), sid)
+    MessageTracer.watch(self(), sid, %{view: info.view, nested?: is_pid(info.parent)})
     link(info.id, sid)
   end
 

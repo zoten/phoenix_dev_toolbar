@@ -619,8 +619,10 @@ defmodule PhoenixDevToolbar.Panels.LiveViewSections do
   end
 
   # The tag is a display string already (ADR 19): not inspected again.
-  defp message_label(%{callback: callback, component: component, message: message}) do
-    [component && short(component), Atom.to_string(callback), message]
+  defp message_label(%{callback: callback, message: message} = data) do
+    subject = Profile.subject(data)
+
+    [subject && short(subject), Atom.to_string(callback), message]
     |> Enum.reject(&is_nil/1)
     |> Enum.join(" ")
   end

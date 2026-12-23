@@ -89,6 +89,17 @@ defmodule PhoenixDevToolbar.Report.MessagesTest do
     assert joined(events) == %{1 => 3}
   end
 
+  test "a burst of short messages after it does not take a query" do
+    burst = for n <- 1..8, do: message(10 + n, 200 + 2 * n, 201 + 2 * n)
+    assert joined([query(1, 190, 197), message(2, 100, 200) | burst]) == %{1 => 2}
+    # Its message was not recorded: nobody's.
+    assert joined([query(1, 180, 190) | burst]) == %{}
+    # Not the next task's either, though that one queries too.
+    next = message(30, 220, 300)
+    events = [query(1, 190, 197), query(3, 240, 250), message(2, 100, 200), next | burst]
+    assert joined(events) == %{1 => 2, 3 => 30}
+  end
+
   test "a query a callback or render owns is no message's" do
     events = [callback(1, 7), query(2, 110, 120, span: 7), message(3, 100, 200)]
     assert joined(events) == %{}

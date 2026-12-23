@@ -280,7 +280,8 @@ defmodule PhoenixDevToolbar.MessageTracerTest do
       [%{sid: sid} | _] = pages
 
       # Four LiveViews of one page, as nested ones are.
-      for %{host: host} <- pages, do: MessageTracer.watch(host.pid, sid)
+      place = %{view: DemoWeb.MessageLive, nested?: true}
+      for %{host: host} <- pages, do: MessageTracer.watch(host.pid, sid, place)
       _ = :sys.get_state(MessageTracer)
       for %{host: host} <- pages, _ <- 1..40, do: send(host.pid, :tick)
       for %{host: host} <- pages, do: settle(host)
@@ -290,6 +291,8 @@ defmodule PhoenixDevToolbar.MessageTracerTest do
       skipped = for {_pid, entry} <- :sys.get_state(MessageTracer).pids, do: entry.skipped
       recorded = for event <- messages(sid), do: event.data.skipped
       assert Enum.sum(skipped) + Enum.sum(recorded) == 60
+      # The windows of the pages they left are gone.
+      assert Map.keys(:sys.get_state(MessageTracer).sids) == [sid]
     end
 
     test "attaching again restores a pattern a module reload dropped" do
@@ -375,6 +378,21 @@ defmodule PhoenixDevToolbar.MessageTracerTest do
       settle(mounted.host)
       assert Enum.drop(tags(sid), before) == [":tock"]
       assert tags(mounted.sid) == [":tock"]
+    end
+
+    test "a pause that ends without a session leaves nothing on" do
+      [{_mfa, spec}, async] = MessageTracer.patterns()
+      own_tracer([])
+      attach_plugins([@traced])
+      %{host: host} = open()
+      _ = flood(host)
+
+      :sys.replace_state(MessageTracer, fn state ->
+        %{state | patterns: [{{Phoenix.LiveView.Channel, :renamed, 2}, spec}, async]}
+      end)
+
+      assert capture_log(&resume/0) =~ "matches no function"
+      refute MessageTracer.tracing?()
     end
 
     test "turning the option off ends a pause" do

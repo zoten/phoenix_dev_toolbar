@@ -73,4 +73,19 @@ defmodule PhoenixDevToolbar.ProfileTest do
     assert length(rows) == 101
     assert %{count: 50} = Enum.find(rows, &(&1.key == :other))
   end
+
+  test "message tags leave room for the callbacks" do
+    messages =
+      for n <- 1..150 do
+        data = %{callback: :handle_info, component: nil, message: "\"post:#{n}\""}
+        %{Event.new(:live_view_message, :message, data, at: 0) | duration: 1}
+      end
+
+    save = callback(:handle_event, 9, %{event: "save"})
+    rows = messages |> Profile.new() |> Profile.add(save) |> Profile.rows()
+
+    assert length(rows) == 52
+    assert %{count: 100} = Enum.find(rows, &(&1.key == :other))
+    assert Enum.any?(rows, &match?(%{key: {:handle_event, nil, "save"}}, &1))
+  end
 end

@@ -151,6 +151,52 @@ defmodule PhoenixDevToolbar.MessageReadersTest do
 
       assert [%{message: ":reload", queries: 1}] = entries(sid, "handle_info")
       assert [%{message: ":load", queries: 1, inferred: false}] = entries(sid, "handle_async")
+
+      # Quiet for longer than quiet_ms.
+      refute_receive :never, 250
+
+      assert %{usable: true, reason: nil, total: %{count: 5}} =
+               Report.interaction(sid, quiet_ms: 200)
+    end
+
+    test "a task whose handle_async was not recorded makes the click unusable" do
+      {host, sid} = open()
+      render_hook(host, "silent", %{})
+      assert_receive {:task, task}
+      # The process's share of this second is used up.
+      for _ <- 1..60, do: send(host.pid, :quiet)
+      release(host, task)
+
+      assert entries(sid, "handle_async") |> Enum.reject(& &1.inferred) == []
+
+      assert %{usable: false, reason: "Message tracing has no record" <> _} =
+               Report.interaction(sid)
+    end
+
+    test "a cancelled task still has its handle_async recorded" do
+      {host, sid} = open()
+      render_hook(host, "silent", %{})
+      assert_receive {:task, _task}
+      render_hook(host, "cancel", %{})
+      settle(host)
+
+      assert [%{message: ":load"}] = entries(sid, "handle_async")
+      assert %{tasks: %{count: 1}} = Report.interaction(sid, event: "silent")
+    end
+
+    test "messages past their cap are counted in the summary, and compare says so" do
+      limits = Store.limits()
+      on_exit(fn -> Store.put_limits(limits) end)
+      {_host, before} = open()
+      {host, sid} = open()
+      Store.put_limits(max_events: 5)
+      for _ <- 1..20, do: send(host.pid, :quiet)
+      settle(host)
+      _ = :sys.get_state(Store)
+
+      assert %{callbacks: %{messages_trimmed: trimmed}} = Report.summary(sid)
+      assert trimmed > 0
+      assert Report.compare(before, sid).warning =~ "traced messages were trimmed"
     end
 
     test "a LiveView crash in a message is an entry and makes the click unusable" do
@@ -215,6 +261,15 @@ defmodule PhoenixDevToolbar.MessageReadersTest do
 
       assert [_, _] = messages = entries(sid, "handle_info")
       assert Enum.map(messages, & &1.queries) == [1, 1]
+
+      assert messages |> Enum.map(& &1.view) |> Enum.sort() ==
+               [DemoWeb.InteractionChildLive, DemoWeb.InteractionLive]
+
+      assert sid |> Report.query_groups(:callback) |> Enum.map(& &1.key) |> Enum.sort() == [
+               "DemoWeb.InteractionChildLive handle_info {:query, ...}",
+               "DemoWeb.InteractionLive handle_info {:query, ...}"
+             ]
+
       assert Enum.sort(queried(sid).handle_info) == ["child", "parent"]
     end
 

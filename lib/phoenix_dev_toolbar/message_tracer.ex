@@ -46,7 +46,7 @@ defmodule PhoenixDevToolbar.MessageTracer do
   @check_every 500
   @tag_bytes 128
   @flags [:call, :arity, :return_to, :monotonic_timestamp]
-  # Set while a session is up: the only thing a host process reads.
+  # Set while a session is up or paused: the only thing a host process reads.
   @active {MessageTracer, :active}
   # Set by the last flood, for the life of the VM.
   @flooded {MessageTracer, :flooded}
@@ -92,6 +92,7 @@ defmodule PhoenixDevToolbar.MessageTracer do
   ]
 
   @type pattern :: {mfa(), :ets.match_spec()}
+  @type place :: %{view: module(), nested?: boolean()}
 
   @doc "The traced functions and their match specs."
   @spec patterns() :: [pattern()]
@@ -124,15 +125,20 @@ defmodule PhoenixDevToolbar.MessageTracer do
 
   @doc """
   Has the LiveView `pid` of the page `sid` traced. Runs in that process: one
-  `:persistent_term` read, and a cast only while a session is up.
+  `:persistent_term` read, and a cast only while tracing is on. `place` is its
+  module, and whether it is nested in the page's.
   """
-  @spec watch(pid(), String.t()) :: :ok
-  def watch(pid, sid) when is_pid(pid) and is_binary(sid) do
-    case :persistent_term.get(@active, false) do
-      true -> GenServer.cast(MessageTracer, {:watch, pid, sid})
+  @spec watch(pid(), String.t(), place()) :: :ok
+  def watch(pid, sid, place) when is_pid(pid) and is_binary(sid) do
+    case tracing?() do
+      true -> GenServer.cast(MessageTracer, {:watch, pid, sid, place})
       false -> :ok
     end
   end
+
+  @doc "Whether tracing is on, a pause after a flood included. One `:persistent_term` read."
+  @spec tracing?() :: boolean()
+  def tracing?, do: :persistent_term.get(@active, false)
 
   ## Server
 
@@ -159,7 +165,7 @@ defmodule PhoenixDevToolbar.MessageTracer do
        # sid => {window start, messages recorded in it}
        sids: %{},
        floods: 0,
-       # After a flood: {timer, watched {pid, sid}, newest first}.
+       # After a flood: {timer, watched {pid, sid, place}, newest first}.
        paused: nil
      }}
   end
@@ -172,18 +178,21 @@ defmodule PhoenixDevToolbar.MessageTracer do
 
   @impl GenServer
   # Mounted during a pause: traced once it is over.
-  def handle_cast({:watch, pid, sid}, %{paused: {timer, watched}} = state) do
-    watched = Enum.take([{pid, sid} | List.keydelete(watched, pid, 0)], @max_pids)
+  def handle_cast({:watch, pid, sid, place}, %{paused: {timer, watched}} = state) do
+    watched = Enum.take([{pid, sid, place} | List.keydelete(watched, pid, 0)], @max_pids)
     {:noreply, %{state | paused: {timer, watched}}}
   end
 
-  def handle_cast({:watch, _pid, _sid}, %{session: nil} = state), do: {:noreply, state}
+  def handle_cast({:watch, _pid, _sid, _place}, %{session: nil} = state), do: {:noreply, state}
 
-  def handle_cast({:watch, pid, sid}, %{pids: pids} = state) when is_map_key(pids, pid),
-    do: {:noreply, put_in(state.pids[pid].sid, sid)}
+  def handle_cast({:watch, pid, sid, place}, %{pids: pids} = state) when is_map_key(pids, pid) do
+    %{sid: old} = entry = Map.fetch!(pids, pid)
+    state = %{state | pids: %{pids | pid => %{entry | sid: sid, place: place}}}
+    {:noreply, release_sid(state, old)}
+  end
 
-  def handle_cast({:watch, pid, sid}, state),
-    do: {:noreply, state |> make_room() |> add(pid, sid)}
+  def handle_cast({:watch, pid, sid, place}, state),
+    do: {:noreply, state |> make_room() |> add(pid, sid, place)}
 
   @impl GenServer
   def handle_info({:trace_ts, pid, :call, _mfa, tag, at}, state),
@@ -227,7 +236,7 @@ defmodule PhoenixDevToolbar.MessageTracer do
 
   @impl GenServer
   def terminate(_reason, state) do
-    _ = close(state)
+    _ = state |> close() |> unpause()
     :ok
   end
 
@@ -304,6 +313,8 @@ defmodule PhoenixDevToolbar.MessageTracer do
   end
 
   defp fail(state, why) do
+    # Still set when a pause ends without a session.
+    _ = :persistent_term.erase(@active)
     Logger.warning("[phoenix_dev_toolbar] " <> why)
     %{state | failed?: true}
   end
@@ -347,7 +358,12 @@ defmodule PhoenixDevToolbar.MessageTracer do
   # A burst over many tabs is over soon: the same LiveViews are traced again
   # after the pause.
   defp flooded(state) do
-    watched = for pid <- state.newest, do: {pid, state.pids[pid].sid}
+    watched =
+      for pid <- state.newest do
+        %{sid: sid, place: place} = Map.fetch!(state.pids, pid)
+        {pid, sid, place}
+      end
+
     warn_flood("paused", "It resumes in #{div(@pause_ms, 1000)} s")
     state = close(state)
     # Mounts are noted during the pause.
@@ -373,7 +389,7 @@ defmodule PhoenixDevToolbar.MessageTracer do
   end
 
   defp rewatch(_watched, %{session: nil} = state), do: state
-  defp rewatch({pid, sid}, state), do: add(state, pid, sid)
+  defp rewatch({pid, sid, place}, state), do: add(state, pid, sid, place)
 
   ## Watched processes
 
@@ -387,11 +403,12 @@ defmodule PhoenixDevToolbar.MessageTracer do
     forget(state, oldest)
   end
 
-  defp add(state, pid, sid) do
+  defp add(state, pid, sid, place) do
     case trace_process(state.session, pid) do
       1 ->
         entry = %{
           sid: sid,
+          place: place,
           monitor: Process.monitor(pid),
           open: nil,
           down: nil,
@@ -409,9 +426,12 @@ defmodule PhoenixDevToolbar.MessageTracer do
 
   defp forget(state, pid) do
     {%{sid: sid}, pids} = Map.pop!(state.pids, pid)
-    state = %{state | pids: pids, newest: List.delete(state.newest, pid)}
+    release_sid(%{state | pids: pids, newest: List.delete(state.newest, pid)}, sid)
+  end
 
-    case Enum.any?(pids, fn {_pid, entry} -> entry.sid == sid end) do
+  # A page's window goes with its last process.
+  defp release_sid(state, sid) do
+    case Enum.any?(state.pids, fn {_pid, entry} -> entry.sid == sid end) do
       true -> state
       false -> %{state | sids: Map.delete(state.sids, sid)}
     end
@@ -463,6 +483,7 @@ defmodule PhoenixDevToolbar.MessageTracer do
     data =
       tag
       |> describe()
+      |> Map.merge(entry.place)
       |> Map.merge(%{pid: pid, crashed?: crashed?, skipped: entry.skipped})
 
     event =
