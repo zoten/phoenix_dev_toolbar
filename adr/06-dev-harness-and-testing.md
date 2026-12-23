@@ -29,9 +29,14 @@ correctness and boundedness need tests, not just eyeballing.
   `insert_all`, a unique conflict, an invalid insert), Plugin errors (a demo plugin that
   fails on demand in its collector, summary, tab callbacks or template, to check
   quarantine and Re-enable), Memory (grows assigns, makes garbage, floods the message
-  queue and starts a task, for the Process tab), and a dead Plug page. Phoenix and LiveView JS
+  queue and starts a task, for the Process tab), Locks (only with `PDT_POSTGRES_URL` set,
+  since SQLite has no row locks: a second repo, `Demo.PostgresRepo`, whose `pdt_demo`
+  schema is recreated on boot, and one button per situation of ADR 20: a two row
+  transfer, a lock held through a silence, a wait, a deadlock with its retry,
+  `SKIP LOCKED`, `NOWAIT`, an advisory lock, `FOR UPDATE` outside a transaction;
+  without the variable the page says how to set it), and a dead Plug page. Phoenix and LiveView JS
   come from `deps/` through `Plug.Static`, so the harness has no build step.
-  `ecto_sqlite3`, `bandit` and `jason` are `only: :dev` (`jason` also `:test`), `oban`
+  `ecto_sqlite3`, `postgrex`, `bandit` and `jason` are `only: [:dev, :test]`, `oban`
   `only: [:dev, :test]`: the example plugins in `examples/` are compiled in tests
   (`elixirc_paths`) and loaded by `dev.exs`, never shipped (the package lists `lib/`). Because
   `Demo.Repo` only exists once the script runs, `dev.exs` attaches the collector again
