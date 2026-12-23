@@ -102,8 +102,8 @@ When the project's MCP config has the `phoenix-dev-toolbar` server
   With `{PhoenixDevToolbar.Plugins.LiveView, trace_messages: true}` in the
   `plugins` config (OTP 27+, opt-in, restart to apply), each `handle_info` and
   `handle_async` has its own row with `duration_us` and `message` (`:tick`,
-  `{:saved, ...}`, a broadcast's event: a tag, never the content). The render
-  after it is a row of its own.
+  `{:saved, ...}`, a broadcast's event: a tag, never the content). The time
+  leaves out the render that follows.
 - Results are capped (60_000 bytes by default). A `truncated` result has
   `next_offset` and a `hint`: page with `offset: next_offset`, pass `max_bytes`
   (`0` = no cap, for a file), or narrow (filters, `group_by`, lower `limit`, no

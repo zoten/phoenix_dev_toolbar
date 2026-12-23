@@ -229,7 +229,7 @@ defmodule PhoenixDevToolbar.Store do
   neither uses nor waits for. Only for a writer with a bound of its own (the
   MessageTracer, ADR 19).
   """
-  @spec insert_unmetered(Session.sid(), Event.t()) :: insert_result()
+  @spec insert_unmetered(Session.sid(), Event.t()) :: :ok | :no_session
   def insert_unmetered(sid, %Event{} = event) when is_binary(sid) do
     do_insert(sid, event, limits())
   rescue
