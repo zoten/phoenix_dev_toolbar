@@ -77,6 +77,33 @@ queries in `lock_conflicts` in under 1 s.
 another tab), MCP `page_transactions` and `lock_conflicts`, `txn` and `lock` on
 query rows and the full export, `summary/2` and Markdown.
 
+**In the tab** (the Ecto tab's Transactions sub-tab, `Panels.EctoTransactions`,
+positions and words in the pure `Panels.EctoTimeline`):
+
+- Findings first, each a sentence, `certain` or `likely`, linked to what it names.
+  One about two transactions (or a transaction and a statement outside any) draws
+  them on one time axis: their conflicting locks, numbered in the order taken, the
+  same letter on the same row or table, a line where the holder of a wait ended.
+  Sides that did not run near each other are each drawn from their own start, and
+  it says so. A database error names the victim only: the other side is taken from
+  an opposite order or wait finding and said to be likely. Two findings about one
+  pair share a figure.
+- A card per transaction (newest, longest or most idle; those with locks by
+  default): a SQL lane where silences show, then a lane per lock, hatched while the
+  query that asked ran, solid while held. Unknown times get words and no bar.
+- A lane or a statement goes to its query row, a row back to its transaction. A row
+  the filter hides or the list no longer keeps is said, not skipped.
+- "Check other pages" runs `lock_conflicts/1` in a task, one at a time, cancelled on
+  a page change; this page's come first.
+- Server rendered HTML, no chart library: the bars are decoration, every fact is
+  also text, and mode and state are never colour alone. The one script brings a
+  linked row into view (`reveal.mjs`).
+- Cost and bounds: read only while the sub-tab is shown, at most every 500 ms (and
+  once when the tab's page is loaded, for its warn mark; on the Queries view the
+  mark otherwise follows only the database's lock errors and locks outside a
+  transaction). A page of 500 queries reads in about 8 ms. At most 50 cards, 12
+  lanes each (50 expanded), 100 statement blocks a card, 20 findings, 20 conflicts.
+
 ## Consequences
 
 - An agent reads which locks were taken, in what order and for how long, and can

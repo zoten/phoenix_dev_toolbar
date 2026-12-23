@@ -66,7 +66,10 @@ defmodule PhoenixDevToolbar.Plug do
   | `#pdt-panel` | `data-pdt-root` (root sid), `data-pdt-sids` (comma separated) |
   | tab section | `data-pdt-tab` (plugin id); hidden tabs are in the DOM too |
   | every event row | `data-pdt-row`, `data-pdt-sid`, `data-pdt-seq`, `data-pdt-duration-us` |
-  | `query` row | `data-pdt-source`, `data-pdt-error`, `data-pdt-n-plus-one`, `data-pdt-transaction` (`begin`, `commit` or `rollback`), `data-pdt-noise` (why it is framework noise); the query count leaves out rows with either of these two |
+  | `query` row | `data-pdt-source`, `data-pdt-error`, `data-pdt-n-plus-one`, `data-pdt-transaction` (`begin`, `commit` or `rollback`), `data-pdt-noise` (why it is framework noise); the query count leaves out rows with either of these two. `data-pdt-txn` (its transaction), `data-pdt-lock` (the mode it asked for), `data-pdt-target` (a link brought you to it) |
+  | `transaction` card (Ecto tab, Transactions) | `data-pdt-txn` (the seq of its `begin`), `data-pdt-outcome` (`commit`, `rollback`, `open` or `lost`), `data-pdt-held-us`, `data-pdt-idle-us`, `data-pdt-locks` (how many) |
+  | `lock` lane of a card | `data-pdt-mode`, `data-pdt-table`, `data-pdt-requested-us` (from the end of `begin`), `data-pdt-held-us`, `data-pdt-result` (`acquired`, `none`, `failed`, `unknown`) |
+  | `lock-finding` row | `data-pdt-kind`, `data-pdt-certain` (`true` or `false`, always written) |
   | `n-plus-one` row | `data-pdt-count`, `data-pdt-callbacks` |
   | `callback` row | `data-pdt-callback`, `data-pdt-event`, `data-pdt-error` |
   | `render` row | `data-pdt-error` |

@@ -76,14 +76,19 @@ defmodule PhoenixDevToolbar.Components do
       class={[
         "pdt-row",
         failed?(@event) && "pdt-row--error",
-        (@noise || @transaction) && "pdt-row--noise"
+        (@noise || @transaction) && "pdt-row--noise",
+        @event.data[:target?] && "pdt-target"
       ]}
       {row_attrs("query", @event,
         "data-pdt-source": @event.data.source,
         "data-pdt-error": failed?(@event),
         "data-pdt-n-plus-one": @event.data[:n_plus_one?] == true,
         "data-pdt-noise": @noise,
-        "data-pdt-transaction": @transaction && Atom.to_string(@transaction)
+        "data-pdt-transaction": @transaction && Atom.to_string(@transaction),
+        "data-pdt-txn": @event.data[:txn],
+        "data-pdt-lock": @event.data[:lock] && Atom.to_string(@event.data[:lock].mode),
+        "data-pdt-target": @event.data[:target?] == true,
+        tabindex: @event.data[:target?] && "-1"
       )}
     >
       <div class="pdt-row__head">
@@ -118,6 +123,13 @@ defmodule PhoenixDevToolbar.Components do
         >
           N+1<span class="pdt-sr-only">: Repeated in one callback (or between two callbacks): see the N+1 list above</span>
         </span>
+        <.txn_tags
+          :if={@event.data[:txn] || @event.data[:lock]}
+          seq={@event.seq}
+          txn={@event.data[:txn]}
+          lock={@event.data[:lock]}
+          target={@target}
+        />
         <span :if={origin(@event)} class="pdt-origin">{origin(@event)}</span>
         <button
           :if={@target && Explain.explainable?(@event)}
@@ -182,6 +194,31 @@ defmodule PhoenixDevToolbar.Components do
         </dl>
       </div>
     </li>
+    """
+  end
+
+  # Its transaction (a link to it) and the lock it asked for (ADR 20).
+  attr :seq, :integer, required: true
+  attr :txn, :any, required: true
+  attr :lock, :any, required: true
+  attr :target, :any, required: true
+
+  defp txn_tags(assigns) do
+    ~H"""
+    <button
+      :if={@target && @txn}
+      id={"pdt-txn-link-#{@seq}"}
+      type="button"
+      class="pdt-button pdt-button--small"
+      phx-click="goto_txn"
+      phx-value-seq={@txn}
+      phx-target={@target}
+      aria-label={"Show transaction #{@txn} of query #{@seq}"}
+      data-pdt-keep-focus
+    >
+      txn #{@txn}
+    </button>
+    <span :if={@lock} id={"pdt-lock-tag-#{@seq}"} class="pdt-tag pdt-tag--lock">{@lock.text}</span>
     """
   end
 

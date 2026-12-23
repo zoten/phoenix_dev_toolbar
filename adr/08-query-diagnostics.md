@@ -13,6 +13,12 @@ params needed to replay a query.
 
 ## Decision
 
+**Two sub-tabs**: Queries (the list, the default) and Transactions (ADR 20). A query
+row carries the `txn #n` of its transaction, a link to it, and the lock it asked
+for. The tags are folded one event at a time (`Panels.EctoTags`, the rules of
+`Transactions`, one entry per open transaction), so a row never re-folds the page;
+a reset or a filter change takes them from `Transactions.index/1` over the whole page.
+
 **N+1 detector** (`PhoenixDevToolbar.NPlusOne`, pure, folded event by event in the
 panel: in the Ecto summary for the badge and in the Ecto tab for the list).
 - A group is the same SQL from the same origin in one callback span of one session
@@ -168,7 +174,7 @@ each query.
   `PDT_POSTGRES_URL` is set (always in CI, a `postgres:17` service), on Postgres
   (`DemoWeb.PostgresRepo`, tag `:postgres`, one schema per run): typed params, the plan
   lines, the query never run, the local timeout, errors leaving the connection usable.
-  `ecto_sqlite3` is a dev and test dependency, `postgrex` a test one. MyXQL is untested.
+  `ecto_sqlite3` and `postgrex` are dev and test dependencies. MyXQL is untested.
 
 ## Open limits
 

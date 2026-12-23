@@ -10,6 +10,10 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
   # export may run EXPLAINs. One EXPLAIN or copy at a time.
   # Filter (QueryTags): view only. Hidden tags outlive the page; a toggle
   # re-reads the delivered events from the Store and resets the stream.
+  # Transactions sub-tab (ADR 20, EctoTransactions): read from Report only while
+  # it is shown, at most every @txn_refresh_ms; its view is bounded
+  # (EctoTimeline). Query rows are tagged as they arrive (EctoTags). Other pages
+  # are read on demand, in start_async, one read at a time.
 
   use PhoenixDevToolbar.Panel
 
@@ -21,9 +25,16 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
   alias PhoenixDevToolbar.Notify
   alias PhoenixDevToolbar.NPlusOne
   alias PhoenixDevToolbar.PageData
+  alias PhoenixDevToolbar.Panel
+  alias PhoenixDevToolbar.Panels
+  alias PhoenixDevToolbar.Panels.EctoTags
+  alias PhoenixDevToolbar.Panels.EctoTimeline
+  alias PhoenixDevToolbar.Panels.EctoTransactions
   alias PhoenixDevToolbar.Plugins
   alias PhoenixDevToolbar.QueryTags
+  alias PhoenixDevToolbar.Report
   alias PhoenixDevToolbar.Store
+  alias PhoenixDevToolbar.Transactions
   alias PhoenixDevToolbar.Truncate
 
   # Rows kept in the DOM; the Store keeps 500 events per plugin and session.
@@ -33,6 +44,11 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
   @side_limit 50
   # Source chips in the filter row; the others stay shown.
   @chip_limit 50
+  # The Transactions view is read at most this often (app env for the tests).
+  @txn_refresh_ms 500
+  @findings 20
+  @sub_tabs ~w(queries transactions)
+  @sorts %{"newest" => :newest, "longest" => :longest, "idle" => :idle}
 
   @impl Phoenix.LiveComponent
   def mount(socket) do
@@ -55,8 +71,13 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
        tag_counts: %{},
        total: 0,
        visible: 0,
-       upto: 0
-     )}
+       upto: 0,
+       ecto_tab: "queries",
+       tagged: EctoTags.new(),
+       tags: %{},
+       txn_timer: nil
+     )
+     |> reset_transactions()}
   end
 
   @impl PhoenixDevToolbar.Panel
@@ -67,6 +88,8 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
       socket
       |> cancel_explain()
       |> cancel_export()
+      |> cancel_conflicts()
+      |> reset_transactions()
       |> assign(
         open: MapSet.new(),
         plans: %{},
@@ -74,7 +97,7 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
         exporting: nil
       )
 
-    restream(socket, events)
+    socket |> restream(events) |> read_on_reset(events)
   end
 
   # Folds `events` from scratch and replaces the rows with the visible ones.
@@ -93,10 +116,14 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
         tag_counts: %{},
         total: 0,
         visible: 0,
-        upto: 0
+        upto: 0,
+        tagged: EctoTags.new(),
+        tags: %{}
       )
 
     {queries, socket} = detect(events, socket)
+    # The whole page at once: exact also where a `begin` was trimmed.
+    socket = assign(socket, :tags, page_tags(events, queries))
 
     stream(socket, :queries, Enum.map(queries, &with_side(socket, &1)),
       reset: true,
@@ -107,8 +134,15 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
   @impl PhoenixDevToolbar.Panel
   def handle_events(events, socket) do
     {queries, socket} = detect(events, socket)
-    Enum.reduce(queries, socket, &stream_insert(&2, :queries, &1, limit: -@dom_limit))
+    socket = Enum.reduce(queries, socket, &stream_insert(&2, :queries, &1, limit: -@dom_limit))
+    maybe_refresh(socket, events)
   end
+
+  @impl PhoenixDevToolbar.Panel
+  def handle_info(:txn_refresh, socket),
+    do: socket |> assign(:txn_timer, nil) |> refresh_if_shown()
+
+  def handle_info(_message, socket), do: socket
 
   # Folds the queries into the detector; a query at or past its group's
   # threshold is marked for its row. The detector itself changes on every
@@ -123,13 +157,19 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
         {mark(event, result), state}
       end)
 
-    queries = Enum.filter(marked, &(&1.kind == :query))
+    {queries, tagged} =
+      marked
+      |> Enum.filter(&(&1.kind == :query))
+      |> Enum.map_reduce(socket.assigns.tagged, &tag/2)
+
     hidden = socket.assigns.hidden
     visible = Enum.filter(queries, &QueryTags.visible?(&1.data, hidden))
 
     socket =
       socket
       |> assign(:n_plus_one, n_plus_one)
+      |> assign(:tagged, tagged)
+      |> update(:tags, &keep_tags(&1, queries))
       |> assign(:groups, NPlusOne.groups(n_plus_one))
       |> assign(:detected, NPlusOne.detected(n_plus_one))
       |> update(:flagged, &flag(&1, queries))
@@ -144,6 +184,49 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
       |> update(:upto, &Enum.reduce(events, &1, fn event, upto -> max(event.seq || 0, upto) end))
 
     {visible, socket}
+  end
+
+  defp page_tags(events, queries) do
+    index = Transactions.index(events)
+
+    for %{seq: seq} = event <- queries, entry = index[seq], into: %{} do
+      {seq, %{txn: entry.txn, lock: lock_tag(entry.lock, event)}}
+    end
+  end
+
+  # The row carries its tag, so a row never re-reads its page.
+  defp tag(event, tagged) do
+    {tagged, tag} = EctoTags.add(tagged, event)
+    {put_tag(event, tag), tagged}
+  end
+
+  defp put_tag(event, nil), do: %{event | data: Map.drop(event.data, [:txn, :lock])}
+
+  defp put_tag(event, %{txn: txn, lock: lock}),
+    do: %{event | data: Map.merge(event.data, %{txn: txn, lock: lock_tag(lock, event)})}
+
+  defp lock_tag(nil, _event), do: nil
+
+  defp lock_tag(%{spec: spec}, %{data: data}) do
+    mode = EctoTimeline.mode_text(%{scope: spec.scope, mode: spec.mode, sql: data[:sql]})
+    %{mode: spec.mode, text: tag_text(mode, String.contains?(mode, "lock"))}
+  end
+
+  defp tag_text(mode, true), do: mode
+  defp tag_text(mode, false), do: "lock: " <> mode
+
+  # Kept for rows rendered again (details, EXPLAIN), like the rows themselves
+  # bounded: the newest @dom_limit.
+  defp keep_tags(tags, queries) do
+    tags =
+      for %{seq: seq, data: %{txn: txn} = data} <- queries, reduce: tags do
+        acc -> Map.put(acc, seq, %{txn: txn, lock: data[:lock] && data.lock})
+      end
+
+    case map_size(tags) > @dom_limit do
+      true -> Map.take(tags, tags |> Map.keys() |> Enum.sort() |> Enum.take(-@dom_limit))
+      false -> tags
+    end
   end
 
   defp mark(event, :ok), do: event
@@ -272,6 +355,70 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
 
   def handle_event("hide_plan", _params, socket), do: {:noreply, socket}
 
+  def handle_event("ecto_tab", %{"tab" => tab}, socket) when tab in @sub_tabs,
+    do: {:noreply, show_tab(socket, tab)}
+
+  def handle_event("txn_sort", %{"sort" => sort}, socket) when is_map_key(@sorts, sort),
+    do: {:noreply, socket |> assign(:txn_sort, Map.fetch!(@sorts, sort)) |> refresh()}
+
+  def handle_event("txn_locks_only", _params, %{assigns: %{txn_view: %{} = view}} = socket),
+    do: {:noreply, socket |> assign(:txn_locks_only, not view.locks_only?) |> refresh()}
+
+  def handle_event("txn_lanes", %{"seq" => seq}, socket) when is_binary(seq) do
+    with {seq, ""} <- Integer.parse(seq),
+         true <- card?(socket, seq) do
+      open = socket.assigns.txn_open
+
+      open =
+        case MapSet.member?(open, seq) do
+          true -> MapSet.delete(open, seq)
+          false -> open |> MapSet.put(seq) |> newest(@side_limit)
+        end
+
+      {:noreply, socket |> assign(:txn_open, open) |> refresh()}
+    else
+      _unknown -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("goto_txn", %{"seq" => seq}, socket) when is_binary(seq) do
+    case Integer.parse(seq) do
+      {seq, ""} -> {:noreply, goto_txn(socket, seq)}
+      _invalid -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("goto_query", %{"seq" => seq}, socket) when is_binary(seq) do
+    case Integer.parse(seq) do
+      {seq, ""} -> {:noreply, goto_query(socket, seq)}
+      _invalid -> {:noreply, socket}
+    end
+  end
+
+  # The filter hid the row a link asked for: show everything, then go there.
+  def handle_event("show_hidden", _params, %{assigns: %{notice: {:filtered, seq}}} = socket),
+    do: {:noreply, socket |> assign(:hidden, MapSet.new()) |> refilter() |> goto_query(seq)}
+
+  def handle_event("check_pages", _params, %{assigns: %{conflicts: :reading}} = socket),
+    do: {:noreply, socket}
+
+  def handle_event("check_pages", _params, socket) do
+    sids = socket.assigns.page.sids
+    # The app env is the tests' seam, to hold a read open.
+    read =
+      Application.get_env(:phoenix_dev_toolbar, :lock_conflicts_reader, &Report.lock_conflicts/1)
+
+    {:noreply,
+     socket
+     |> assign(:conflicts, :reading)
+     |> start_async(:conflicts, fn -> read_conflicts(read, sids) end)}
+  end
+
+  # Stale or malformed: a button of a view that is gone.
+  def handle_event(event, _params, socket)
+      when event in ~w(ecto_tab txn_sort txn_locks_only txn_lanes goto_txn goto_query show_hidden),
+      do: {:noreply, socket}
+
   # Clear is an event in the Store (ADR 08): the Ecto summary (the badge) and
   # this tab fold it like any other, and a page re-read keeps it.
   def handle_event("clear_n_plus_one", _params, socket) do
@@ -287,6 +434,15 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
   end
 
   @impl Phoenix.LiveComponent
+  def handle_async(:conflicts, {:ok, conflicts}, socket),
+    do: {:noreply, assign(socket, :conflicts, conflicts)}
+
+  # A page change cancels the read.
+  def handle_async(:conflicts, {:exit, {:shutdown, :cancel}}, socket), do: {:noreply, socket}
+
+  def handle_async(:conflicts, {:exit, reason}, socket),
+    do: {:noreply, assign(socket, :conflicts, {:error, Truncate.inspect_value(reason)})}
+
   def handle_async(:explain, {:ok, {seq, result}}, socket) do
     socket = assign(socket, :explaining, nil)
 
@@ -341,6 +497,222 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
 
     restream(socket, events)
   end
+
+  ## Transactions
+
+  defp reset_transactions(socket),
+    do:
+      assign(socket,
+        txn_view: nil,
+        txn_sort: :newest,
+        txn_locks_only: nil,
+        txn_open: MapSet.new(),
+        txn_pinned: nil,
+        txn_read_at: nil,
+        conflicts: nil,
+        target: nil,
+        notice: nil
+      )
+
+  # A page shown in this tab is read once, for the sub-tab's warn mark.
+  defp read_on_reset(socket, []), do: socket
+  defp read_on_reset(socket, _events), do: refresh(socket)
+
+  defp show_tab(socket, "transactions"),
+    do: socket |> assign(ecto_tab: "transactions", notice: nil) |> refresh()
+
+  defp show_tab(socket, tab), do: assign(socket, :ecto_tab, tab)
+
+  # New queries re-read a shown view, at most every @txn_refresh_ms; a
+  # throttled read is scheduled, so the last query is never missed.
+  defp maybe_refresh(%{assigns: %{ecto_tab: "transactions"}} = socket, [_ | _]),
+    do: throttled_refresh(socket, wait_ms(socket.assigns.txn_read_at))
+
+  defp maybe_refresh(socket, _events), do: socket
+
+  defp wait_ms(nil), do: 0
+
+  defp wait_ms(at) do
+    interval = Application.get_env(:phoenix_dev_toolbar, :txn_refresh_ms, @txn_refresh_ms)
+    max(at + interval - System.monotonic_time(:millisecond), 0)
+  end
+
+  defp throttled_refresh(socket, 0), do: refresh(socket)
+
+  defp throttled_refresh(%{assigns: %{txn_timer: ref}} = socket, _wait) when ref != nil,
+    do: socket
+
+  defp throttled_refresh(socket, wait) do
+    ref = Panel.send_after(Panels.Ecto, socket.assigns.id, :txn_refresh, wait)
+    assign(socket, :txn_timer, ref)
+  end
+
+  defp refresh_if_shown(%{assigns: %{ecto_tab: "transactions", shown?: true}} = socket),
+    do: refresh(socket)
+
+  defp refresh_if_shown(socket), do: socket
+
+  defp refresh(socket) do
+    sids = socket.assigns.page.sids
+
+    {transactions, findings} =
+      PageData.safe(
+        fn ->
+          {Report.transactions(sids, children: false, verbose: true),
+           Report.lock_findings(sids, children: false, limit: @findings)}
+        end,
+        {[], []}
+      )
+
+    view =
+      EctoTimeline.build(transactions, findings,
+        sort: socket.assigns.txn_sort,
+        locks_only: socket.assigns.txn_locks_only,
+        open: socket.assigns.txn_open,
+        pinned: socket.assigns.txn_pinned,
+        loose: &loose(socket, &1)
+      )
+
+    assign(socket, txn_view: view, txn_read_at: System.monotonic_time(:millisecond))
+  end
+
+  # A statement outside any transaction, drawn as the other side of a wait: its
+  # lock ends with it.
+  defp loose(socket, seq) do
+    with %{duration: duration} = event <- find(socket, seq),
+         %{lock: %{spec: spec} = lock} <- Transactions.index([event])[seq] do
+      duration = duration || 0
+
+      %{
+        seq: seq,
+        loose?: true,
+        at: DateTime.from_unix!(event.at - duration, :microsecond),
+        outcome: :none,
+        partial: false,
+        held_us: duration,
+        origin: List.first(List.wrap(event.data[:stacktrace])),
+        statements: [%{seq: seq}],
+        findings: [],
+        locks: [
+          %{
+            order: 1,
+            seq: seq,
+            mode: spec.mode,
+            explicit: spec.explicit,
+            scope: spec.scope,
+            tables: spec.tables,
+            rows: lock.rows,
+            row: lock[:row],
+            option: spec.option,
+            requested_us: 0,
+            duration_us: duration,
+            held_us: 0,
+            result: lock.result,
+            sql: lock.sql
+          }
+        ]
+      }
+    else
+      _none -> nil
+    end
+  end
+
+  defp card?(%{assigns: %{txn_view: %{cards: cards}}}, seq),
+    do: Enum.any?(cards, &(&1.seq == seq))
+
+  defp card?(_socket, _seq), do: false
+
+  defp goto_txn(socket, seq) do
+    socket =
+      socket
+      |> assign(ecto_tab: "transactions", txn_pinned: seq, notice: nil)
+      |> refresh()
+
+    case card?(socket, seq) do
+      true -> push_event(socket, "pdt:reveal", %{id: "pdt-txn-#{seq}"})
+      false -> assign(socket, :notice, {:no_txn, seq})
+    end
+  end
+
+  defp goto_query(socket, seq) do
+    socket = assign(socket, ecto_tab: "queries", notice: nil)
+
+    case {shown?(socket, seq), find(socket, seq)} do
+      {true, %{} = event} -> socket |> target(event) |> reveal_query(seq)
+      {false, %{} = event} -> assign(socket, :notice, missing_row(socket, event))
+      {_shown, nil} -> assign(socket, :notice, {:gone, seq})
+    end
+  end
+
+  defp missing_row(socket, %{seq: seq, data: data}) do
+    case QueryTags.visible?(data, socket.assigns.hidden) do
+      true -> {:older, seq}
+      false -> {:filtered, seq}
+    end
+  end
+
+  # Marks the row, and unmarks the one marked before.
+  defp target(socket, event) do
+    before = socket.assigns.target
+    socket = assign(socket, :target, event.seq)
+
+    case before && before != event.seq && shown?(socket, before) && find(socket, before) do
+      %{} = previous -> socket |> insert_row(previous) |> insert_row(event)
+      _none -> insert_row(socket, event)
+    end
+  end
+
+  defp reveal_query(socket, seq), do: push_event(socket, "pdt:reveal", %{id: "pdt-query-#{seq}"})
+
+  # Runs in the task: only the bounded result reaches the panel.
+  defp read_conflicts(read, sids) do
+    found = read.(limit: nil)
+    mine? = fn conflict -> Enum.any?(conflict.sides, &(&1.sid in sids)) end
+    {mine, others} = Enum.split_with(found, mine?)
+    {_date, {hour, minute, second}} = :calendar.local_time()
+
+    items =
+      (mine ++ others)
+      |> Enum.take(@findings)
+      |> Enum.map(&conflict_item(&1, mine?.(&1), sids))
+
+    %{
+      read_at: Enum.map_join([hour, minute, second], ":", &pad/1),
+      total: length(found),
+      items: items
+    }
+  end
+
+  defp pad(n), do: n |> Integer.to_string() |> String.pad_leading(2, "0")
+
+  defp conflict_item(conflict, mine?, sids) do
+    %{
+      kind: conflict.kind,
+      severity: severity(conflict.kind),
+      certain?: conflict.certain,
+      text: conflict.text,
+      mine?: mine?,
+      sides:
+        for side <- Enum.take(conflict.sides, 4) do
+          %{
+            txn: side.txn,
+            seq: side.seq,
+            path: side.path && Truncate.prefix(side.path, 80),
+            page_sid: side.page_sid,
+            here?: side.sid in sids,
+            place: EctoTimeline.place(side)
+          }
+        end
+    }
+  end
+
+  defp severity(kind) when kind in [:deadlock, :lock_timeout, :serialization], do: :error
+  defp severity(_kind), do: :warn
+
+  defp cancel_conflicts(%{assigns: %{conflicts: :reading}} = socket),
+    do: cancel_async(socket, :conflicts)
+
+  defp cancel_conflicts(socket), do: socket
 
   defp export(%{assigns: %{explaining: nil, exporting: nil}} = socket, format, explain?) do
     page = Map.take(socket.assigns.page, [:root, :sids, :path])
@@ -416,6 +788,8 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
       event.data
       |> Map.put(:n_plus_one?, MapSet.member?(flagged, event.seq))
       |> Map.put(:open?, MapSet.member?(open, event.seq))
+      |> Map.put(:target?, socket.assigns.target == event.seq)
+      |> Map.merge(Map.get(socket.assigns.tags, event.seq, %{}))
       |> put_plan(Map.get(plans, event.seq))
 
     %{event | data: data}
@@ -442,41 +816,145 @@ defmodule PhoenixDevToolbar.Panels.Ecto do
   def render(assigns) do
     ~H"""
     <div id="pdt-ecto">
-      <.n_plus_one_list
-        :if={@detected > 0}
-        groups={@groups}
-        detected={@detected}
-        root={@page.root}
+      <.sub_tabs
+        tab={@ecto_tab}
+        count={txn_count(@ecto_tab, @txn_view, @tagged)}
+        warn?={warn?(@txn_view, @tagged)}
         target={@myself}
       />
-      <.export_form
-        :if={@queries?}
-        exporting={@exporting != nil}
-        busy={@exporting != nil or @explaining != nil}
-        choice={@export_choice}
-        href={download_href(@page, @export_choice)}
-        page={page_key(@page)}
-        target={@myself}
-      />
-      <.filter_row
-        :if={@queries?}
-        counts={@tag_counts}
-        hidden={@hidden}
-        total={@total}
-        visible={@visible}
-        target={@myself}
-      />
-      <ul id="pdt-queries" class="pdt-list" phx-update="stream">
-        <li id="pdt-queries-empty" class="pdt-list__empty">No queries yet.</li>
-        <.query_row
-          :for={{id, event} <- @streams.queries}
-          id={id}
-          event={event}
+      <.notice :if={@notice} notice={@notice} target={@myself} />
+      <div
+        id="pdt-ecto-queries"
+        role="tabpanel"
+        aria-labelledby="pdt-ecto-tab-queries"
+        hidden={@ecto_tab != "queries"}
+      >
+        <.n_plus_one_list
+          :if={@detected > 0}
+          groups={@groups}
+          detected={@detected}
           root={@page.root}
           target={@myself}
         />
-      </ul>
+        <.export_form
+          :if={@queries?}
+          exporting={@exporting != nil}
+          busy={@exporting != nil or @explaining != nil}
+          choice={@export_choice}
+          href={download_href(@page, @export_choice)}
+          page={page_key(@page)}
+          target={@myself}
+        />
+        <.filter_row
+          :if={@queries?}
+          counts={@tag_counts}
+          hidden={@hidden}
+          total={@total}
+          visible={@visible}
+          target={@myself}
+        />
+        <ul id="pdt-queries" class="pdt-list" phx-update="stream">
+          <li id="pdt-queries-empty" class="pdt-list__empty">No queries yet.</li>
+          <.query_row
+            :for={{id, event} <- @streams.queries}
+            id={id}
+            event={event}
+            root={@page.root}
+            target={@myself}
+          />
+        </ul>
+      </div>
+      <div
+        id="pdt-ecto-transactions"
+        role="tabpanel"
+        aria-labelledby="pdt-ecto-tab-transactions"
+        hidden={@ecto_tab != "transactions"}
+      >
+        <EctoTransactions.transactions
+          :if={@ecto_tab == "transactions"}
+          view={@txn_view}
+          sort={@txn_sort}
+          pinned={@txn_pinned}
+          conflicts={@conflicts}
+          sids={@page.sids}
+          target={@myself}
+        />
+      </div>
     </div>
+    """
+  end
+
+  defp txn_count("transactions", %{total: total}, _tagged), do: total
+  defp txn_count(_tab, _view, %{count: count}), do: count
+
+  defp warn?(%{findings: [_ | _]}, _tagged), do: true
+  defp warn?(_view, %{alert?: alert?}), do: alert?
+
+  attr :tab, :string, required: true
+  attr :count, :integer, required: true
+  attr :warn?, :boolean, required: true
+  attr :target, :any, required: true
+
+  defp sub_tabs(assigns) do
+    ~H"""
+    <nav class="pdt-subtabs" role="tablist" aria-label="Ecto">
+      <button
+        :for={{tab, label} <- [{"queries", "Queries"}, {"transactions", "Transactions"}]}
+        id={"pdt-ecto-tab-" <> tab}
+        type="button"
+        role="tab"
+        aria-selected={to_string(@tab == tab)}
+        aria-controls={"pdt-ecto-" <> tab}
+        tabindex={if(@tab == tab, do: "0", else: "-1")}
+        class={["pdt-subtab", @tab == tab && "pdt-subtab--active"]}
+        phx-click="ecto_tab"
+        phx-value-tab={tab}
+        phx-target={@target}
+      >
+        {label}
+        <span :if={tab == "transactions"} id="pdt-txn-tab-count" class="pdt-filter__count">
+          {@count}
+        </span>
+        <span
+          :if={tab == "transactions" and @warn?}
+          id="pdt-txn-tab-warn"
+          class="pdt-subtab__warn"
+          title="Lock findings on this page"
+        >
+          <span aria-hidden="true">!</span><span class="pdt-sr-only">, has lock findings</span>
+        </span>
+      </button>
+    </nav>
+    """
+  end
+
+  attr :notice, :any, required: true
+  attr :target, :any, required: true
+
+  # A link whose destination is not on screen says so.
+  defp notice(assigns) do
+    ~H"""
+    <p id="pdt-ecto-notice" class="pdt-txn__note" role="status">
+      <%= case @notice do %>
+        <% {:filtered, seq} -> %>
+          Query #{seq} is hidden by the filter.
+          <button
+            id="pdt-show-hidden"
+            type="button"
+            class="pdt-button pdt-button--small"
+            phx-click="show_hidden"
+            phx-target={@target}
+          >
+            Show all and go to it
+          </button>
+        <% {:older, seq} -> %>
+          Query #{seq} is older than the rows kept in the Queries list.
+        <% {:gone, seq} -> %>
+          Query #{seq} is no longer stored.
+        <% {:no_txn, seq} -> %>
+          Transaction #{seq} is no longer stored.
+      <% end %>
+    </p>
     """
   end
 

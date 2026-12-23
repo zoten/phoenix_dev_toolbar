@@ -82,7 +82,9 @@ defmodule PhoenixDevToolbar.PanelPayloadTest do
     event_bytes = Map.get(sent, panel.pid, 0)
 
     # The open (Ecto) tab's 40 collapsed rows (no details) are the mount: 60 KB with inline details.
-    assert mount_bytes < 36_000
+    # About 1 KB of it is the sub-tabs (Queries, Transactions), sent once; LiveView 1.1 is the
+    # larger of the supported versions.
+    assert mount_bytes < 37_000
     assert event_bytes > 0 and event_bytes < 1_500
   end
 
