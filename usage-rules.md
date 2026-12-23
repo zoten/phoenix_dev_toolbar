@@ -72,6 +72,13 @@ When the project's MCP config has the `phoenix-dev-toolbar` server
   `usable` is false: `reason` says what to do ("Not settled yet" means you read
   too soon). A test can count differently: seed data, caches, inline jobs, the
   dead render, async work the test does not wait for.
+- A deadlock, a lock timeout, a page that waits or blocks others: `lock_conflicts`
+  first (every captured page: the other side is usually another tab or user), then
+  `page_transactions` for one page (`sort: "longest"` or `"idle"`): its locks in the
+  order they were taken, `held_us`, and `idle_us` (locks held while no SQL ran). Quote
+  `certain: false` findings as likely, never as facts. No finding does not mean no
+  contention: background jobs, other nodes, foreign key locks and triggers are not
+  seen, and locks are read for Postgres repos only.
 - To check a change: `page_summary`, note its `sid`, edit, reload the page,
   then `compare_pages` with `before: sid` (the newest capture of the same path
   after it, or pass `after` or `path`): deltas, N+1 and errors fixed or new

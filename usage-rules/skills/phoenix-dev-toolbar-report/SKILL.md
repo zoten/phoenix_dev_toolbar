@@ -1,6 +1,6 @@
 ---
 name: phoenix-dev-toolbar-report
-description: "Use when verifying how a Phoenix page behaves at runtime with phoenix_dev_toolbar: counting queries, finding or confirming the fix of an N+1, counting what one click costs before setting a query budget, timing LiveView callbacks, or checking a page for errors after a code change. Reads PhoenixDevToolbar.Report inside the running dev server, or through the toolbar MCP tools."
+description: "Use when verifying how a Phoenix page behaves at runtime with phoenix_dev_toolbar: counting queries, finding or confirming the fix of an N+1, counting what one click costs before setting a query budget, timing LiveView callbacks, investigating a deadlock, a lock wait or a transaction held open too long, or checking a page for errors after a code change. Reads PhoenixDevToolbar.Report inside the running dev server, or through the toolbar MCP tools."
 ---
 
 # Verify a page with PhoenixDevToolbar.Report
@@ -13,6 +13,8 @@ assumptions. Full API: the `PhoenixDevToolbar.Report` docs.
 - You changed how a page loads data, a context function it calls, or a LiveView
   callback, and want to confirm the effect.
 - The user says a page is slow or runs too many queries.
+- A deadlock, a lock timeout, a request that hangs behind another, or a change to
+  code that takes locks.
 - You are about to add query logging, a telemetry handler or a throwaway test to
   count queries: the running dev server already has the numbers.
 - Before claiming "the N+1 is fixed", "fewer queries" or "no errors".
@@ -137,6 +139,30 @@ seed data, caches, inline jobs, the dead render, or async work it does not wait
 for. `transactions` are counted apart: a test counting raw telemetry events sees
 `begin` and `commit` too. The toolbar is not installed in the test env: count
 there with a plain `:telemetry` handler.
+
+### Locks, waits and deadlocks
+
+1. Reproduce it in the running app, both sides when you can (two tabs, two users).
+2. `lock_conflicts` (`Report.lock_conflicts()`): every captured page, worst first. Each
+   finding has a sentence (`text`), `certain`, and its `sides`: page, callback,
+   transaction and locks in order.
+3. `page_transactions` (`Report.transactions(page, sort: :longest)`) for one page.
+   Compare the locks by `order`, `mode`, `tables` and `row` (`id = 1`).
+
+| Finding | What to do |
+|---|---|
+| `deadlock`, `opposite_order` | take the locks in one order everywhere (sort the ids first), and retry on a deadlock |
+| `waited` | look at why the other transaction held the lock so long, often a `held_idle` |
+| `held_idle` | move slow work (HTTP, mail, computing) out of the transaction |
+| `lock_outside_transaction` | the lock is released at once: open a transaction around it and the work it protects |
+| `lock_timeout` | expected with `NOWAIT`: check that the code handles it |
+| `session_advisory` | prefer `pg_advisory_xact_lock`, released with the transaction |
+
+`certain: false` is inferred from timing or order: say "likely". `UPDATE`, `DELETE` and
+upserts lock rows too (`mode: write`, `explicit: false`). Not seen: background jobs and
+other nodes, foreign key and unique index locks, triggers. So "no finding" is not "no
+contention", and a missing blocker is probably one of those. Locks are read for Postgres
+repos only. To check a fix, note a `sid` first, then pass it as `since`.
 
 ## 4. Change the code, trigger again, compare
 

@@ -20,6 +20,7 @@ you are working on.
 - **Request tab**: the routed request, its route, status and duration, and exceptions with the stacktrace.
 - **Ecto tab**: every query with its params (values under sensitive key names are redacted, positional params are not: see `redact:`), timings (total, queue, query, decode) and origin, attributed to the request, the LiveView callback or the `Task` that ran it. Framework queries that run on every dev request (`Phoenix.Ecto.CheckRepoStatus`) are dimmed and left out of the count.
 - **N+1 detection**: the same query from the same origin repeated 5 times in one callback is flagged (the threshold is configurable). Through `Report` and MCP, each group names the callbacks it repeated in and its callers: the LiveView, controller or `on_mount` frame above the Repo call.
+- **Transactions and locks**: each transaction on a time axis, with its locks in the order they were taken (`FOR UPDATE` and friends, advisory locks, and those an `UPDATE` or `DELETE` takes without saying so), how long each was held and the time spent with no SQL running. Deadlocks, likely waits, locks taken in opposite orders and a `FOR UPDATE` outside a transaction are explained in a sentence, with both transactions drawn together. Locks are read for Postgres repos.
 - **EXPLAIN**: one click on a SELECT, run in a transaction that is rolled back, never `EXPLAIN ANALYZE`.
 - **JSON export** of the page's queries, short or with EXPLAIN plans, and **Copy as Markdown** of the whole page report, ready to paste into an issue or an agent chat.
 - **LiveView tab**: lifecycle timings (`mount`, `handle_params`, `handle_event`, `render`), assigns with a diff per event, an event log that includes client `phx:` events, and the component tree.
@@ -47,6 +48,10 @@ you are working on.
 **EXPLAIN and query details**
 
 ![EXPLAIN and query details](media/explain.png)
+
+**Transactions: a deadlock, with both sides on one time axis**
+
+![Two transactions that lock the same two rows in opposite order](media/transactions.png)
 
 **A failing query**
 
@@ -260,7 +265,7 @@ Agents that drive a browser can open the panel in a tab of its own: `/__pdt/pane
 
 ### MCP server
 
-The toolbar is also an MCP server, at `http://localhost:4000/__pdt/mcp` while your dev server runs. Its read-only tools (`list_pages`, `page_summary`, `page_queries`, `page_interaction`, `page_callbacks`, `page_n_plus_one`, `page_telemetry`, `page_errors`, `recent_errors`, `page_report`, `page_assigns_shape`, `compare_pages`) return the same data as `Report`, and the `audit_page` prompt runs a whole audit of one page. It is on whenever the toolbar is, answers only clients on this machine (no proxy), and `config :phoenix_dev_toolbar, mcp: false` turns it off.
+The toolbar is also an MCP server, at `http://localhost:4000/__pdt/mcp` while your dev server runs. Its read-only tools (`list_pages`, `page_summary`, `page_queries`, `page_transactions`, `lock_conflicts`, `page_interaction`, `page_callbacks`, `page_n_plus_one`, `page_telemetry`, `page_errors`, `recent_errors`, `page_report`, `page_assigns_shape`, `compare_pages`) return the same data as `Report`, and the `audit_page` prompt runs a whole audit of one page. It is on whenever the toolbar is, answers only clients on this machine (no proxy), and `config :phoenix_dev_toolbar, mcp: false` turns it off.
 
 Check it with a ping, which answers a JSON result:
 
@@ -269,6 +274,8 @@ curl -s -X POST -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,
 ```
 
 To know what one click costs, trigger it alone in a browser, wait a second with the page open, and call `page_interaction` (`event: "save"`). It counts the queries of the callback, of the tasks it started, of the renders after it and of the `handle_info` and `handle_async` that follow, and says with `usable` and `reason` whether the number can serve as a query budget. With `trace_messages: true` on the LiveView plugin (OTP 27+), each `handle_info` and `handle_async` is timed and named, and the `handle_async` of the click's own tasks count as certain.
+
+For a deadlock, a lock timeout or a page that blocks others, start from `lock_conflicts`: it reads every captured page, since the other side is usually another tab or user. `page_transactions` then lists one page's transactions and their locks in order. Each finding says whether it is `certain` or inferred, and background jobs or other nodes are not seen.
 
 Without an MCP client (a subagent, a script), call the tools with `curl` and read the JSON text with `jq`. Load the page first: that is a dead render, with no connected mount and no LiveView events. Brief subagents with this recipe:
 

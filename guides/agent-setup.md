@@ -145,9 +145,11 @@ tools and fields. `serverInfo.version` in the `initialize` reply names the
 running release.
 
 Besides the per-page tools (`page_summary`, `page_queries`, `page_interaction` (all the
-queries one click caused), `page_n_plus_one`,
+queries one click caused), `page_transactions` (transactions and their locks in order), `page_n_plus_one`,
 `page_errors`, `page_assigns_shape`, `page_telemetry` with the opt-in Telemetry plugin), the server has `page_report` (a page as
 Markdown) and an `audit_page` prompt (`path`) that runs a whole audit of one page.
+`lock_conflicts` reads every captured page: start there for a deadlock, a lock timeout or
+a page that blocks others. Locks are read for Postgres repos only.
 
 Query and N+1 fields worth knowing (with the repo's `stacktrace: true`):
 
