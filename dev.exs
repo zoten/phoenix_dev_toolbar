@@ -508,17 +508,13 @@ defmodule Demo.LocksLive do
     end
   end
 
-  # Returns the number of attempts.
-  defp crossing([first, second], parent) do
+  # Returns the number of attempts. The victim runs again through the same code,
+  # so the toolbar can tell the retry from a new transaction.
+  defp crossing([first, second] = order, parent) do
     {:ok, _} =
       Repo.transaction(fn ->
         lock!(first)
-        send(parent, {:holds_first, self()})
-
-        receive do
-          :go -> :ok
-        end
-
+        meet(parent)
         lock!(second)
         add!(first, -1)
         add!(second, 1)
@@ -526,19 +522,18 @@ defmodule Demo.LocksLive do
 
     1
   rescue
-    Postgrex.Error -> 1 + retry(first, second)
+    Postgrex.Error -> 1 + crossing(order, nil)
   end
 
-  defp retry(first, second) do
-    {:ok, _} =
-      Repo.transaction(fn ->
-        lock!(first)
-        lock!(second)
-        add!(first, -1)
-        add!(second, 1)
-      end)
+  # The first time only: both hold their first row before asking for the second.
+  defp meet(nil), do: :ok
 
-    1
+  defp meet(parent) do
+    send(parent, {:holds_first, self()})
+
+    receive do
+      :go -> :ok
+    end
   end
 
   def render(assigns) do
