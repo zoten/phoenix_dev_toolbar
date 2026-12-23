@@ -116,24 +116,32 @@ are covered by the final review.
   - `live_view_compat.ex`: `async_pids/1` reads `socket.private.live_async`
     (`key => {ref, pid, kind}`, same in 1.1 and 1.2), at most 20 pids; any other
     shape gives `[]` and warns once, as `push_event_names/1` does.
-  - `plugins/live_view.ex` `outcome/4`: `async_pids` on callback `:stop`.
+  - `plugins/live_view.ex`: a snapshot of `async_pids/1` when a `handle_event`
+    starts (kept in the process dictionary until it stops). Its `:stop` event
+    stores `async_running` (the snapshot) and `async_pids` (listed now, not in the
+    snapshot), so a task started by a `mount`, a timer or an earlier click is never
+    credited to this one. Other callbacks store neither.
 - `report.ex`: `interaction(target, opts)`, options `event:` (default: the newest
   `handle_event`) and `quiet_ms:` (500). The window opens at the callback's start
-  (`at - duration`) and closes at the next `handle_event`, or at the first gap
-  longer than `quiet_ms`. Every query in it goes to one bucket:
+  (`at - duration`) and closes at the page's next `handle_event`, or at the first
+  gap longer than `quiet_ms` with no later query of this event's own tasks. Those
+  tasks' queries always count, even past the window; queries of tasks that were
+  already running, or that another event started, never do. Every other query in it
+  goes to one bucket:
 
   | Bucket | Rule | Certainty |
   |---|---|---|
   | `callback` | same `{sid, span}` as the `handle_event` | certain |
-  | `tasks` | its `pids` hold a pid first listed by this callback | certain |
-  | `follow_up` | owned by a later `render`, `update` or `handle_params` | likely |
+  | `tasks` | its `pids` hold one of the event's `async_pids` | certain |
+  | `follow_up` | owned by another callback or render | likely |
   | `inferred` | anything else in the window: `handle_info`, `handle_async` | guess |
 
 - Result: `total`, the four counts with their time, `transactions` and `noise`
   apart, `groups` (caller, SQL preview, count), `settled` (false while a listed
   task is alive or the quiet time has not passed), `overlapped` (another event
-  closed the window), and `usable` with a `reason`: false when the session
-  dropped or trimmed events, is not settled or overlapped.
+  closed the window, or an earlier event's task ran in it), and `usable` with a
+  `reason`: false when the event raised, is not settled or overlapped, the session
+  dropped events, or trimming reached the window (no older query is left).
 - MCP `page_interaction` (`sid`, `path`, `event`, `quiet_ms`). Its description
   says what makes a test count differ: seed data, caches, job settings, the dead
   render, and async work the test does not wait for.
