@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.9] - 2026-12-23
+
 - `inject: false`: capture pages without the bar in them (ADR 04)
 - `project_root` in `list_pages`, `page_summary`, MCP instructions and the boot line (ADR 15)
 - Changed counts: `begin`, `commit`, `rollback` are no longer queries or N+1 (ADR 08, 13, 15)

@@ -115,7 +115,7 @@ you are working on.
 
 ```elixir
 # mix.exs
-{:phoenix_dev_toolbar, "~> 0.0.8", only: :dev}
+{:phoenix_dev_toolbar, "~> 0.0.9", only: :dev}
 
 # config/dev.exs
 config :phoenix_dev_toolbar, repos: [MyApp.Repo]  # optional: defaults to your apps' :ecto_repos
