@@ -139,7 +139,7 @@ defmodule PhoenixDevToolbar.TransactionsReportTest do
 
     markdown = Report.markdown(a.sid)
     assert markdown =~ "## Transactions"
-    assert markdown =~ "1. `for_update accounts`"
+    assert markdown =~ "1. `for_update accounts id = 1`"
     assert markdown =~ "- held_idle: Locks"
   end
 
@@ -152,8 +152,8 @@ defmodule PhoenixDevToolbar.TransactionsReportTest do
   test "lock_conflicts/1 joins pages, with each side's place", %{a: a, b: b} do
     opposite(a, b)
 
-    assert [%{kind: :opposite_order, certain: false, sides: [one, other]} = conflict | _] =
-             Report.lock_conflicts()
+    assert [%{certain: false, sides: [one, other]} = conflict] =
+             Enum.filter(Report.lock_conflicts(), &(&1.kind == :opposite_order))
 
     assert %DateTime{} = conflict.at
     assert Enum.sort([one.path, other.path]) == ["/refund", "/transfer"]
@@ -197,6 +197,21 @@ defmodule PhoenixDevToolbar.TransactionsReportTest do
     assert length(conflicts) <= 20
   end
 
+  test "MCP: every locks answer says what was read and what is not seen", %{a: a} do
+    assert %{"total" => 0, "note" => empty} = call!("lock_conflicts", %{})
+    assert empty =~ "Read 2 page(s) and 0 transaction(s)."
+    assert empty =~ "An empty answer does not mean no contention."
+
+    opposite(a, a)
+
+    assert %{"note" => "Read 2 page(s) and 2 transaction(s)." <> _} = call!("lock_conflicts", %{})
+
+    assert %{"note" => "Read 1 page(s) and 2 transaction(s)." <> _, "findings_total" => total} =
+             call!("page_transactions", %{"sid" => a.sid, "locks_only" => true})
+
+    assert total >= 1
+  end
+
   test "MCP page_transactions: compact by default, verbose adds statements", %{a: a, b: b} do
     opposite(a, b)
 
@@ -223,8 +238,9 @@ defmodule PhoenixDevToolbar.TransactionsReportTest do
   test "MCP lock_conflicts: sides with their panel_url", %{a: a, b: b} do
     opposite(a, b)
 
-    assert %{"total" => total, "conflicts" => [conflict | _]} = call!("lock_conflicts", %{})
+    assert %{"total" => total, "conflicts" => conflicts} = call!("lock_conflicts", %{})
     assert total >= 1
+    conflict = Enum.find(conflicts, &(&1["kind"] == "opposite_order"))
     assert %{"kind" => "opposite_order", "certain" => false, "sides" => [side, _]} = conflict
     assert %{"panel_url" => "http://" <> _, "locks_total" => 2, "path" => _} = side
 

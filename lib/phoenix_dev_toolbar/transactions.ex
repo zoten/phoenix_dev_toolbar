@@ -21,6 +21,11 @@ defmodule PhoenixDevToolbar.Transactions do
   # The ids one lock is matched by; more reads as unknown.
   @lock_ids 50
   @shown_ids 2
+  # A gap this long with locks held is reported (see Findings).
+  @idle_us 100_000
+  @no_locks "Locks are read for Postgres repos only."
+  # Frames of a process whose query is running now.
+  @in_query [Postgrex.Protocol, DBConnection.Holder]
   @cut_marks ["[REDACTED]", "…", "...", "[truncated]"]
 
   @type kind ::
@@ -65,17 +70,20 @@ defmodule PhoenixDevToolbar.Transactions do
   transaction and first lock.
 
   `incomplete:` is a `MapSet` of the sids that lost events: a silence there may
-  be a dropped query, so `held_idle` is not certain.
+  be a dropped query, so `held_idle` is not certain. For transactions still open:
+  `now:` (system microseconds), `open?:` (whether a process still lives) and
+  `idle?:` (whether it is running no query now).
   """
   @spec build([Event.t()], keyword()) :: t()
   def build(events, opts \\ []) do
     incomplete = Keyword.get_lazy(opts, :incomplete, &MapSet.new/0)
     {transactions, loose} = group(statements(events))
+    transactions = still_open(transactions, opts)
     findings = Findings.build(transactions, loose, incomplete)
 
     %{
       transactions: attach(transactions, findings),
-      findings: Enum.map(findings, &Map.delete(&1, :ids)),
+      findings: Enum.map(findings, &Map.drop(&1, [:ids, :weight])),
       queries: index_of(transactions, loose)
     }
   end
@@ -103,6 +111,49 @@ defmodule PhoenixDevToolbar.Transactions do
     index_of(transactions, loose)
   end
 
+  ## Open now
+
+  # How long an open transaction of a live process has been open, and the
+  # silence since its last statement when that process runs no query.
+  defp still_open(transactions, opts) do
+    now = Keyword.get_lazy(opts, :now, fn -> System.system_time(:microsecond) end)
+    open? = Keyword.get(opts, :open?, &alive?/1)
+    idle? = Keyword.get(opts, :idle?, &idle?/1)
+
+    Enum.map(transactions, fn
+      %{outcome: :open, began: began, pid: pid} = txn when is_integer(began) ->
+        case open?.(pid) do
+          true -> %{txn | open_for_us: max(now - began, 0), so_far: so_far(txn, now, idle?)}
+          false -> txn
+        end
+
+      txn ->
+        txn
+    end)
+  end
+
+  defp so_far(%{statements: statements, pid: pid}, now, idle?) do
+    last = List.last(statements)
+
+    case now - last.at >= @idle_us and idle?.(pid) do
+      true -> %{us: now - last.at, after_seq: last.seq, at: last.at, so_far: true}
+      false -> nil
+    end
+  end
+
+  defp alive?(pid) when is_pid(pid), do: node(pid) == node() and Process.alive?(pid)
+  defp alive?(_pid), do: false
+
+  # Telemetry tells of a query once it ended: the stack tells of one running.
+  defp idle?(pid) when is_pid(pid) do
+    case Process.info(pid, :current_stacktrace) do
+      {:current_stacktrace, frames} -> not Enum.any?(frames, &(elem(&1, 0) in @in_query))
+      nil -> false
+    end
+  end
+
+  defp idle?(_pid), do: false
+
   ## Statements
 
   # Each event with its parsed locks. SQL is parsed once however often it runs.
@@ -125,6 +176,8 @@ defmodule PhoenixDevToolbar.Transactions do
         {QueryFrames.noise(data), QueryFrames.transaction(data)}
       end)
 
+    {setting, cache} = cached(cache, {:setting, data[:sql]}, fn -> setting(data[:sql]) end)
+
     case noise do
       "check_repo_status" ->
         {nil, cache}
@@ -134,7 +187,8 @@ defmodule PhoenixDevToolbar.Transactions do
           cached(cache, {:repo, data[:repo]}, fn -> row_locks?(data[:repo]) end)
 
         {parsed, cache} = parsed(cache, row_locks?, data[:sql], data[:sql_tail])
-        {build_statement(event, control, parsed), cache}
+        statement = build_statement(event, control, parsed)
+        {Map.merge(statement, %{setting: setting, row_locks?: row_locks?}), cache}
     end
   end
 
@@ -154,13 +208,38 @@ defmodule PhoenixDevToolbar.Transactions do
     end
   end
 
-  # SQLite has no row locks.
+  # Locks are read as Postgres takes them, so for its repos only.
   defp row_locks?(repo) when is_atom(repo) do
-    not (Code.ensure_loaded?(repo) and function_exported?(repo, :__adapter__, 0) and
-           repo.__adapter__() == Ecto.Adapters.SQLite3)
+    Code.ensure_loaded?(repo) and function_exported?(repo, :__adapter__, 0) and
+      repo.__adapter__() == Ecto.Adapters.Postgres
   end
 
-  defp row_locks?(_repo), do: true
+  defp row_locks?(_repo), do: false
+
+  # Savepoints and `search_path`, which change what a transaction's locks mean.
+  @savepoint_sql ~r/\A\s*savepoint\s+"?([\w$]{1,64})"?\s*;?\s*\z/i
+  @rollback_to_sql ~r/\A\s*rollback(?:\s+(?:work|transaction))?\s+to(?:\s+savepoint)?\s+"?([\w$]{1,64})"?\s*;?\s*\z/i
+  @release_sql ~r/\A\s*release(?:\s+savepoint)?\s+"?([\w$]{1,64})"?\s*;?\s*\z/i
+  @search_path_sql ~r/\A\s*set\s+(?:local\s+|session\s+)?search_path(?:\s+to\s+|\s*=\s*)([^;]{1,200}?)\s*;?\s*\z/i
+
+  defp setting(sql) when is_binary(sql) and byte_size(sql) <= 300 do
+    Enum.find_value(
+      [
+        savepoint: @savepoint_sql,
+        rollback_to: @rollback_to_sql,
+        release: @release_sql,
+        search_path: @search_path_sql
+      ],
+      fn {kind, regex} ->
+        case Regex.run(regex, sql, capture: :all_but_first) do
+          [value] -> {kind, String.downcase(value)}
+          nil -> nil
+        end
+      end
+    )
+  end
+
+  defp setting(_sql), do: nil
 
   defp build_statement(%Event{data: data} = event, control, parsed) do
     duration = event.duration || 0
@@ -184,12 +263,18 @@ defmodule PhoenixDevToolbar.Transactions do
       control: control,
       error: error,
       error_kind: error_kind(error),
+      server_error?: server_error?(error),
       result: result,
+      writes?: parsed.writes?,
       origin: origin(data),
       locks: locks(parsed.locks, data, event),
       unlocks: parsed.unlocks
     }
   end
+
+  # The database's own words; anything else may not have reached it.
+  defp server_error?(nil), do: false
+  defp server_error?(message), do: String.starts_with?(message, ["ERROR ", "FATAL ", "PANIC "])
 
   defp queue_time(%{queue_time: queue}) when is_integer(queue), do: queue
   defp queue_time(_times), do: nil
@@ -222,7 +307,7 @@ defmodule PhoenixDevToolbar.Transactions do
     identity = identity(data)
 
     Enum.map(specs, fn spec ->
-      ids = ids(spec, data)
+      ids = named_ids(spec, data)
 
       %{
         spec: spec,
@@ -236,7 +321,12 @@ defmodule PhoenixDevToolbar.Transactions do
         identity: identity,
         row_key: row_key(spec, data, identity),
         ids: ids,
-        row: row(ids)
+        others: others(spec, data),
+        row: row(ids),
+        path: nil,
+        released_by: nil,
+        until: nil,
+        held_certain: true
       }
     end)
   end
@@ -245,7 +335,10 @@ defmodule PhoenixDevToolbar.Transactions do
   defp lock_result(%{option: :try}, _result), do: :unknown
   # LOCK TABLE has no rows to count.
   defp lock_result(%{scope: :table}, _result), do: :acquired
-  defp lock_result(_spec, {:ok, 0}), do: :none
+  # The row count is the top level's: it says less of the levels below.
+  defp lock_result(%{counted: :all}, {:ok, 0}), do: :none
+  defp lock_result(_spec, {:ok, 0}), do: :unknown
+  defp lock_result(%{counted: :no}, _result), do: :unknown
   defp lock_result(_spec, _result), do: :acquired
 
   # What the query's params were, as far as it can be told: the raw ones kept
@@ -284,14 +377,28 @@ defmodule PhoenixDevToolbar.Transactions do
 
   # The ids the statement surely names, in one form whatever wrote them, or nil.
   # A cut statement's WHERE may go on.
-  defp ids(%{ids: nil}, _data), do: nil
-  defp ids(_spec, %{sql_tail: _}), do: nil
+  defp named_ids(%{ids: nil}, _data), do: nil
+  defp named_ids(%{ids: values}, data), do: values_of(values, data)
 
-  defp ids(%{ids: values}, data) do
+  # The other columns it compares, whose values can tell two rows apart.
+  # Only `*_id` columns (a tenant): a version or a status changes over time on
+  # one row.
+  defp others(%{others: others}, data) do
+    for {column, values} <- others,
+        String.ends_with?(column, "_id"),
+        found = values_of(values, data),
+        found != nil,
+        into: %{},
+        do: {column, MapSet.new(found)}
+  end
+
+  defp values_of(_values, %{sql_tail: _}), do: nil
+
+  defp values_of(values, data) do
     with false <- String.ends_with?(data[:sql], " [truncated]"),
-         {:ok, ids} <- resolve(values, data),
-         true <- ids != [] and length(ids) <= @lock_ids do
-      ids |> Enum.uniq() |> Enum.sort()
+         {:ok, found} <- resolve(values, data),
+         true <- found != [] and length(found) <= @lock_ids do
+      found |> Enum.uniq() |> Enum.sort()
     else
       _unknown -> nil
     end
@@ -519,9 +626,15 @@ defmodule PhoenixDevToolbar.Transactions do
       origin: Enum.find_value(everything, & &1.origin),
       begin_origin: if(first.control == :begin, do: first.origin),
       retry_of: nil,
-      findings: []
+      findings: [],
+      open_for_us: nil,
+      so_far: nil,
+      locks_note: locks_note(first)
     }
   end
+
+  defp locks_note(%{row_locks?: true}), do: nil
+  defp locks_note(_first), do: @no_locks
 
   defp gaps(begin, list) do
     {gaps, _previous} =
@@ -541,28 +654,145 @@ defmodule PhoenixDevToolbar.Transactions do
   # In the order asked for. A statement repeated with the same rows (a stream's
   # fetches) takes nothing new.
   defp transaction_locks(list, began, outcome, ending, repo) do
-    all = Enum.flat_map(list, & &1.locks)
+    all = list |> released(outcome, ending) |> Enum.flat_map(& &1.locks)
     unlocks = for statement <- list, unlock <- statement.unlocks, do: {statement, unlock}
     last = List.last(list)
-    until = if outcome in [:commit, :rollback], do: ending.at, else: last && last.at
 
     all
     |> dedupe()
     |> Enum.with_index(1)
     |> Enum.map(fn {lock, order} ->
-      Map.merge(lock, %{
+      lock
+      |> release(unlocks)
+      |> Map.merge(%{
         order: order,
         repo: repo,
-        requested_us: began && max(lock.at - lock.duration - began, 0),
-        held_us: held(lock, began, outcome, until, unlocks)
+        requested_us: began && max(lock.at - lock.duration - began, 0)
       })
+      |> held(began, last)
     end)
+  end
+
+  # Each statement's locks with what ends them: the transaction's end, unless an
+  # error or a ROLLBACK TO SAVEPOINT did first. `search_path` goes with them.
+  defp released(list, outcome, ending) do
+    default =
+      case outcome in [:commit, :rollback] do
+        true -> %{released_by: :transaction_end, until: ending.at}
+        false -> %{released_by: nil, until: nil}
+      end
+
+    indexed = Enum.with_index(list)
+    {rolled_back, savepoints} = savepoints(indexed)
+    {aborted, certain?} = aborted(indexed, savepoints, ending)
+    ends = Map.merge(aborted, rolled_back)
+
+    {statements, _path} =
+      Enum.map_reduce(indexed, nil, fn {statement, at}, path ->
+        release = Map.get(ends, at, Map.put(default, :held_certain, certain?))
+        locks = Enum.map(statement.locks, &Map.merge(&1, Map.put(release, :path, path)))
+        {%{statement | locks: locks}, search_path(statement, path)}
+      end)
+
+    statements
+  end
+
+  defp search_path(%{setting: {:search_path, path}, error: nil}, _path), do: path
+  defp search_path(_statement, path), do: path
+
+  # {releases by statement index, the savepoints still open}: [{name, index}],
+  # the newest first.
+  defp savepoints(indexed) do
+    Enum.reduce(indexed, {%{}, []}, fn
+      {%{error: nil, setting: {:savepoint, name}}, at}, {ends, open} ->
+        {ends, [{name, at} | open]}
+
+      {%{error: nil, setting: {:release, name}}, _at}, {ends, open} ->
+        {ends, open |> Enum.drop_while(&(elem(&1, 0) != name)) |> Enum.drop(1)}
+
+      {%{error: nil, setting: {:rollback_to, name}} = statement, at}, {ends, open} ->
+        case Enum.drop_while(open, &(elem(&1, 0) != name)) do
+          [{_name, from} | _] = kept -> {rolled_back(ends, indexed, from, at, statement), kept}
+          [] -> {ends, open}
+        end
+
+      _other, acc ->
+        acc
+    end)
+  end
+
+  # An error since the savepoint ended those locks before the ROLLBACK TO did.
+  defp rolled_back(ends, indexed, from, to, statement) do
+    since = Enum.slice(indexed, (from + 1)..(to - 1)//1)
+    failed = Enum.find(since, fn {other, _} -> other.server_error? end)
+    until = if failed, do: elem(failed, 0).at, else: statement.at
+    release = %{released_by: :rollback_to_savepoint, until: until, held_certain: true}
+
+    Enum.reduce(since, ends, fn {_, at}, ends -> Map.put_new(ends, at, release) end)
+  end
+
+  # Postgres drops a transaction's locks at once when a statement fails, unless
+  # a savepoint took the error: a later success, or a commit, proves one. An
+  # error that may not have reached the server proves nothing.
+  defp aborted(_indexed, _savepoints, %{control: :commit, error: nil}), do: {%{}, true}
+
+  defp aborted(indexed, savepoints, _ending) do
+    failed =
+      indexed
+      |> Enum.reject(fn {statement, _} -> statement.control != nil end)
+      |> Enum.reverse()
+      |> Enum.take_while(fn {statement, _} -> statement.error != nil end)
+      |> Enum.reverse()
+
+    case Enum.find(failed, fn {statement, _} -> statement.server_error? end) do
+      nil ->
+        {%{}, failed == []}
+
+      {statement, _at} ->
+        floor = savepoint_floor(savepoints)
+        release = %{released_by: :error, until: statement.at, held_certain: true}
+        ends = for {_, at} <- indexed, at > floor, into: %{}, do: {at, release}
+        {ends, true}
+    end
+  end
+
+  defp savepoint_floor([{_name, at} | _]), do: at
+  defp savepoint_floor([]), do: -1
+
+  # A session advisory lock ends only with its unlock, errors or not.
+  defp release(%{spec: %{scope: :advisory_session}} = lock, unlocks) do
+    lock = %{lock | released_by: nil, until: nil, held_certain: true}
+
+    case Enum.find(unlocks, &unlocks?(&1, lock)) do
+      {statement, _unlock} -> %{lock | released_by: :unlock, until: statement.at}
+      nil -> lock
+    end
+  end
+
+  defp release(%{result: result} = lock, _unlocks) when result in [:none, :failed],
+    do: %{lock | released_by: nil, until: nil}
+
+  defp release(lock, _unlocks), do: lock
+
+  # From the end of the locking query to the release, or to the last statement
+  # seen (a lower bound).
+  defp held(%{result: result} = lock, _began, _last) when result in [:none, :failed],
+    do: Map.put(lock, :held_us, nil)
+
+  defp held(lock, nil, _last), do: Map.put(lock, :held_us, nil)
+
+  defp held(%{spec: %{scope: :advisory_session}, until: nil} = lock, _began, _last),
+    do: Map.put(lock, :held_us, nil)
+
+  defp held(%{until: until} = lock, _began, last) do
+    until = until || (last && last.at)
+    Map.put(lock, :held_us, until && max(until - lock.at, 0))
   end
 
   defp dedupe(locks) do
     {kept, _seen} =
       Enum.reduce(locks, {[], %{}}, fn lock, {kept, seen} ->
-        key = {lock.sql, lock.rows, lock.identity, lock.spec}
+        key = repeat_key(lock)
         repeat? = is_map_key(seen, key) and (lock.row_key != nil or last_same?(kept, lock))
 
         case repeat? and lock.result != :failed do
@@ -574,6 +804,12 @@ defmodule PhoenixDevToolbar.Transactions do
     Enum.reverse(kept)
   end
 
+  # A lock taken again after its release is a new one.
+  defp repeat_key(lock),
+    do:
+      {lock.sql, lock.rows, lock.identity, lock.spec, lock.ids, lock.others, lock.path,
+       lock.released_by, lock.until}
+
   # Without the rows to compare, only a statement right after itself.
   defp last_same?([%{sql: sql, rows: rows} | _], %{sql: sql, rows: rows}), do: true
   defp last_same?(_kept, _lock), do: false
@@ -582,7 +818,7 @@ defmodule PhoenixDevToolbar.Transactions do
   defp upgrade(kept, key, %{result: :acquired} = again) do
     Enum.map(kept, fn
       %{result: :none} = lock ->
-        case {lock.sql, lock.rows, lock.identity, lock.spec} == key do
+        case repeat_key(lock) == key do
           true -> %{again | result: :acquired}
           false -> lock
         end
@@ -593,24 +829,6 @@ defmodule PhoenixDevToolbar.Transactions do
   end
 
   defp upgrade(kept, _key, _again), do: kept
-
-  # From the end of the locking query to the release: the transaction's end, or
-  # its last statement seen (a lower bound). A session advisory lock ends only
-  # with its unlock.
-  defp held(%{result: result}, _began, _outcome, _until, _unlocks)
-       when result in [:none, :failed],
-       do: nil
-
-  defp held(_lock, nil, _outcome, _until, _unlocks), do: nil
-
-  defp held(%{spec: %{scope: :advisory_session}} = lock, _began, _outcome, _until, unlocks) do
-    case Enum.find(unlocks, &unlocks?(&1, lock)) do
-      {statement, _unlock} -> max(statement.at - lock.at, 0)
-      nil -> nil
-    end
-  end
-
-  defp held(lock, _began, _outcome, until, _unlocks), do: until && max(until - lock.at, 0)
 
   @doc "Whether this unlock may release the lock: only a provably different key does not."
   @spec unlocks?({map(), PhoenixDevToolbar.Locks.unlock()}, lock()) :: boolean()

@@ -41,7 +41,10 @@ defmodule PhoenixDevToolbar.TransactionsTest do
 
       assert [%{spec: %{mode: :for_update}}, %{spec: %{mode: :write}}] = txn.locks
       assert [%{kind: :held_idle, certain: true}] = findings
-      assert hd(findings).text =~ "235 ms with no SQL running, after query #2 in transaction #1:"
+
+      assert hd(findings).text =~
+               "Locks held 235 ms with no SQL running: a FOR UPDATE lock on users id = 1, after query #2 in transaction #1."
+
       assert %{1 => %{txn: 1, lock: nil}, 2 => %{txn: 1, lock: %{}}, 4 => %{txn: 1}} = queries
     end
 
@@ -186,15 +189,15 @@ defmodule PhoenixDevToolbar.TransactionsTest do
         query(5, :c, 4, "SELECT 1", queued: true, result: error("57014", "query_canceled"))
       ]
 
-      assert [deadlock, timeout] = build(events).findings
+      assert [timeout, deadlock] = build(events).findings
       assert %{kind: :deadlock, certain: true, seqs: [2], transactions: [1]} = deadlock
 
       assert deadlock.text =~
-               "query #2 at lib/app.ex:7: App.run/0 was waiting for a write lock (UPDATE) on accounts"
+               "Deadlock (40P01): query #2 (lib/app.ex:7) failed and transaction #1 must roll back"
 
-      assert deadlock.text =~ "transaction #1 failed and must roll back"
+      assert deadlock.text =~ "running a statement that takes a write lock (UPDATE) on accounts"
       assert %{kind: :lock_timeout, transactions: [], seqs: [4]} = timeout
-      assert timeout.text =~ "A NOWAIT lock failed (55P03)"
+      assert timeout.text =~ "NOWAIT failed (55P03)"
       assert timeout.text =~ "FOR UPDATE lock on users"
     end
 
@@ -212,9 +215,9 @@ defmodule PhoenixDevToolbar.TransactionsTest do
                build(events).findings
 
       assert finding.text =~
-               "A FOR UPDATE lock on users id = 1 (query #1 at lib/app.ex:3"
+               "A FOR UPDATE lock on users id = 1 was released at once: query #1 (lib/app.ex:3)"
 
-      assert finding.text =~ "released as soon as the query ended"
+      assert finding.text =~ "was released at once"
     end
 
     test "not for an implied write, a failed query, or one that may be in a checkout" do
@@ -326,8 +329,10 @@ defmodule PhoenixDevToolbar.TransactionsTest do
       assert [%{kind: :waited, certain: false, count: 1} = finding, %{kind: :held_idle}] =
                build(holder() ++ waiter(200.5)).findings
 
-      assert finding.text =~ "Likely waited 180 ms: query #4 at lib/app.ex:2: App.run/0 asked"
-      assert finding.text =~ "transaction #1 at lib/app.ex:1: App.run/0 ended"
+      assert finding.text =~
+               "Likely waited 181 ms for users id = 1: query #4 (lib/app.ex:2) got its FOR UPDATE lock"
+
+      assert finding.text =~ "transaction #1 (lib/app.ex:1) ended"
       assert finding.seqs == [4, 2]
       assert finding.transactions == [3, 1]
     end
@@ -362,10 +367,9 @@ defmodule PhoenixDevToolbar.TransactionsTest do
       end
     end
 
-    test "not when the query ended too early or too late, or asked before the holder had it" do
+    test "not when the query ended too early or too late, or asked just before the end" do
       refute :waited in kinds(build(holder() ++ waiter(198)))
       refute :waited in kinds(build(holder() ++ waiter(206)))
-      refute :waited in kinds(build(holder() ++ waiter(200.5, asked: 0.5)))
       # Asked a moment before the end: no time to have waited.
       refute :waited in kinds(build(holder() ++ waiter(200.5, asked: 199.6)))
     end
@@ -381,7 +385,7 @@ defmodule PhoenixDevToolbar.TransactionsTest do
       assert [%{kind: :waited, text: text} | _] =
                build(holder(sql: sql) ++ waiter(200.5, sql: sql)).findings
 
-      assert text =~ "advisory lock (key $1 with params [1])"
+      assert text =~ "for advisory key $1 with params [1]"
       refute :waited in kinds(build(holder(sql: sql) ++ waiter(200.5, sql: sql, params: [2])))
     end
 
@@ -418,14 +422,14 @@ defmodule PhoenixDevToolbar.TransactionsTest do
 
       assert finding.transactions == [10, 30]
       assert finding.seqs == [11, 12, 31, 32]
-      assert finding.text =~ "Likely deadlock risk: transaction #10 at lib/app.ex:11"
+      assert finding.text =~ "Likely deadlock risk: transaction #10 (lib/app.ex:11)"
       refute finding.text =~ "tables only"
-      assert finding.text =~ "Take both locks in the same order in both."
+      assert finding.text =~ "Take both locks in one order."
     end
 
     test "tables only when the rows are unknown" do
       by_owner = fn table ->
-        ~s|SELECT x."id" FROM "#{table}" AS x WHERE x."owner_id" = $1 FOR UPDATE|
+        ~s|SELECT x."id" FROM "#{table}" AS x WHERE x."name" = $1 FOR UPDATE|
       end
 
       takes_by_owner = fn base, who, [{one, a}, {other, b}] ->

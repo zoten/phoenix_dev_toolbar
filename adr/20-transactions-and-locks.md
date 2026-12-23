@@ -22,6 +22,10 @@ Nothing new runs in the host's processes but one copy: when the stored SQL is cu
 its last 200 bytes are kept too (`sql_tail`), because a `FOR UPDATE` clause comes
 last.
 
+**Only what the events prove** is `certain: true`: an inference from timing or order
+says "Likely" or "may", and a row count, a lock or an idle time that cannot be told is
+`unknown` or nil.
+
 **Grouping** (`Transactions`, pure): per `{sid, process, repo}` in `seq` order. A
 successful `begin` opens, `commit` or `rollback` closes, the queries without
 `queue_time` between belong to it. A query with one, or another `begin`, proves the
@@ -35,19 +39,38 @@ group that had a failed statement, with the same `begin` origin, or the same ori
 and first SQL (Ecto gives `begin` no stacktrace).
 
 **Locks** (`Locks`, pure): a hand written tokenizer, one pass, so literals, comments
-and quoted identifiers never match and hostile SQL costs a few ms.
+and quoted identifiers never match; a hostile statement of 16 KB costs under 50 ms (the
+stored SQL is at most 8 KB). Read for repos whose adapter is `Ecto.Adapters.Postgres`
+only: the others keep transactions and times, with `locks: []` and a `locks_note`.
 
 | Kind | Read from | `mode`, `scope` |
 |---|---|---|
-| Row clause | `FOR UPDATE`, `NO KEY UPDATE`, `SHARE`, `KEY SHARE` (`OF`, `NOWAIT`, `SKIP LOCKED`, subqueries too), `LOCK IN SHARE MODE` | `for_*`, `row` |
+| Row clause | `FOR UPDATE`, `NO KEY UPDATE`, `SHARE`, `KEY SHARE` (`OF`, `NOWAIT`, `SKIP LOCKED`, subqueries too) | `for_*`, `row` |
 | Implied | `UPDATE`, `DELETE`, `ON CONFLICT DO UPDATE` | `write`, `row`, `explicit: false` |
-| Table | `LOCK TABLE ... IN x MODE` | the mode, `table` |
+| Table | `LOCK TABLE ... IN x MODE`, `TRUNCATE` | the mode, `table` |
 | Advisory | `pg_[try_]advisory_*` | `exclusive`/`shared`, `advisory_xact`/`advisory_session` |
 
-A lock has its `order`, `tables` (empty when unknown), `rows` (the redacted params
-preview), `requested_us`, `duration_us`, `held_us` and `result` (`acquired`, `none`,
-`failed`, `unknown` for a try lock). A statement repeating the same rows (a stream's
-fetches) is one lock. SQLite has no row locks: transactions only.
+`EXPLAIN` without `ANALYZE` locks no row. A lock has its `order`, `tables` (empty when
+unknown), `rows` (the redacted params preview), `row`, `requested_us`, `duration_us`,
+`held_us`, `released_by`, `held_certain` and `result`: `acquired`, `none`, `failed` or
+`unknown`. The row count speaks for the statement's top level: below it (a subquery, a
+data modifying CTE) zero proves nothing, and a row only proves a lock under an
+`UPDATE`, `DELETE` or `INSERT`. A try lock is always `unknown`. A statement repeating
+the same rows (a stream's fetches) is one lock.
+
+**Release**: Postgres drops a transaction's locks the moment a statement fails. When no
+later statement but the end succeeds (and the end is not a successful `commit`), they
+end at the error (`released_by: error`): in `held_us`, `held_idle` and as holders of
+`waited`. A later success proves a savepoint (Ecto's `mode: :savepoint` shows none):
+they go on. An error that did not come from the database (it may not have reached it)
+ends nothing and sets `held_certain: false`. `ROLLBACK TO SAVEPOINT` releases what was
+taken after that savepoint (`RELEASE` and nesting followed). Session advisory locks
+end only with an unlock.
+
+**Open now**: `open_for_us` is now less the end of `begin`, for an `open` transaction
+whose process is alive. Its `held_us` ends at its last statement. A silence of 100 ms
+since then is `held_idle` "so far", unless its process is running a query (read from
+its stack, at read time).
 
 **Row identity** is, first, the id: a row lock of one table whose top level WHERE
 compares `id` by equality (`= $3`, `= 5`, `= ANY($1)`, `IN (...)`), ANDed with anything
@@ -56,6 +79,11 @@ and a common id is the same row, whatever the statement: a `SELECT ... FOR UPDAT
 `Repo.update` and a `Repo.delete` match. Ids with none in common prove the rows differ.
 An `OR`, a subquery, a `CASE`, a join or a second table, a cut statement or a value that
 was not captured: no id. Only `id` is read: the schema, so the primary key, is not known.
+
+Rows are apart too when another ANDed equality on the same `*_id` column has no value in
+common (one `id` in two tenants). Other columns do not count: a version or a status of
+one row changes over time. Tables under different `search_path`s set in the transaction
+(`SET [LOCAL] search_path`) are different tables.
 
 Values come from what the database got: the raw params kept for EXPLAIN (a SELECT),
 `where_params` for a write, or the SQL's literal. A UUID written as text equals its 16
@@ -71,29 +99,36 @@ Without an id, a row is the same whole SQL with the same params: the raw ones ke
 EXPLAIN, else a preview with nothing cut or redacted. `SKIP LOCKED` never proves two
 rows equal.
 
-**Findings**: a `kind`, one sentence, the `seqs`, the transactions, a `count`, and
-`certain`. Conflicts follow Postgres' row and table lock matrices (an `UPDATE` is
-`FOR NO KEY UPDATE`, a `DELETE` `FOR UPDATE`).
+**Findings**: a `kind`, a short sentence, the `seqs`, the transactions, a `count`, and
+`certain`. The sentence leads with what happened and to which row, names one call site
+per transaction as `file:line`, and ends with the advice; full frames are in `sides`,
+`origin` and `caller`. Sorted by severity (the table's order), then by time lost, then
+newest; the `opposite_order` of a deadlock's victim follows that deadlock. Conflicts
+follow Postgres' row and table lock matrices (an `UPDATE` is `FOR NO KEY UPDATE`, a
+`DELETE` `FOR UPDATE`).
 
 | Kind | When | Certain |
 |---|---|---|
-| `deadlock`, `lock_timeout`, `serialization` | the database said so | yes |
-| `lock_outside_transaction` | an explicit row or `xact` lock on a queued query | yes |
-| `session_advisory` | a session advisory lock with no later unlock of that process that may release it | yes, unless the page lost events |
-| `held_idle` | locks held through a gap of 100 ms or more | yes, unless the page lost events |
-| `waited` | a lock query of another process ended between 1 ms before and 5 ms after the end of a transaction that held the same row (or advisory key, or a `LOCK TABLE`) in a conflicting mode since before it started, and they overlapped 1 ms or more. The waiter may be a statement outside a transaction | no |
-| `opposite_order` | two processes take the same two rows the other way round, or two tables ("tables only: may touch different rows", never when the ids of one table have none in common). The second lock must be one that waits. Without ids, two statements on one table with the same params count as one row. No finding under a common earlier lock on the same row, key or table (`LOCK TABLE`) | no |
+| `deadlock`, `lock_timeout`, `serialization` | the database said so. What it waited for is named only if the message names it: else it may be another lock (foreign key, unique index, trigger) | yes |
+| `lock_outside_transaction` | an explicit row or `xact` lock on a queued query that writes nothing (`UPDATE ... (SELECT ... SKIP LOCKED)` is right as it is) | yes |
+| `session_advisory` | a session advisory lock with no later unlock of that process that may release it | yes for a lock surely got, unless the page lost events; "if it was granted" for a try |
+| `waited` | a lock query of 10 ms or more ended between 1 ms before and 5 ms after another process released the same row (or advisory key, or a `LOCK TABLE`) held in a conflicting mode, got before the query ended, and they overlapped 1 ms or more. A holder that got it during the wait (the next in a queue) counts from then, and the sentence gives both times. The waiter may be a statement outside a transaction | no |
+| `held_idle` | locks held through 100 ms or more with no SQL of that process on any repo | yes, unless the page lost events or `held_certain` is false |
+| `opposite_order` | two processes take the same two rows the other way round, or two tables ("tables only: may touch different rows", never when the rows are apart). The second lock must be one that waits. Without ids, two statements on one table with the same params count as one row. No finding under a common earlier lock on the same row, key or table (`LOCK TABLE`) | no |
 
 A wait is never claimed from a duration alone. Each pattern is one finding with a
 count. Matching costs grow with the queries, not their square: holders are indexed
-by resource and end time, and order pairs by resource (the first 16 of a
-transaction, a common earlier lock looked for among 64). Measured: 500 queries of a page in a few ms; a full Store of 25,000
-queries in `lock_conflicts` in under 1 s.
+by resource and release time, and order pairs by resource (the first 16 of a
+transaction, a common earlier lock looked for among 64). The SQL of one read is parsed
+once per distinct statement. Measured: 500 queries of a page in a few ms; a full Store of
+25,000 queries in 0.7 to 0.9 s, 1.7 to 2.5 s when every SQL differs; lists of 50 ids on
+every lock cost about 0.5 ms per query.
 
 **Read by**: `Report.transactions/2`, `lock_findings/2` (a page) and
 `lock_conflicts/1` (every page, since the other side of a deadlock is usually
 another tab), MCP `page_transactions` and `lock_conflicts`, `txn` and `lock` on
-query rows and the full export, `summary/2` and Markdown.
+query rows and the full export, `summary/2` and Markdown. The two MCP answers carry a
+`note` of what was read and what is not seen, empty or not.
 
 **In the tab** (the Ecto tab's Transactions sub-tab, `Panels.EctoTransactions`,
 positions and words in the pure `Panels.EctoTimeline`):
@@ -139,16 +174,22 @@ positions and words in the pure `Panels.EctoTimeline`):
 
 - Not seen: locks of untracked processes (background jobs, other nodes, a psql
   session), foreign key and unique index locks, locks taken in triggers or
-  functions, the row order of a multi row `FOR UPDATE`. No finding does not mean
-  no contention.
+  functions, `MERGE`, `ALTER TABLE` and other DDL, the row order of a multi row
+  `FOR UPDATE`, repos other than Postgres. No finding does not mean no contention.
+- An `UPDATE` of a key column blocks `FOR KEY SHARE` too; key columns are not known, so
+  it reads as `FOR NO KEY UPDATE`.
+- A `search_path` set outside the transaction (`after_connect`, a session `SET`
+  before it) is not seen: its tables read as one with the same names elsewhere.
+- A `*_id` column that changes on one row (an owner or a worker) reads it as two rows.
 - A row named another way (a unique `email`, a primary key not called `id`, a composite
   one) is only matched with the same SQL and params: an `UPDATE` with a changing
   `updated_at` then never matches, and its waits and opposite orders are missed.
-- No id for a `?` placeholder (MyXQL), a statement starting with a CTE, or an `id` before
+- No id for a statement starting with a CTE, or an `id` before
   the last 3 params of a write (three or more conditions after it, or an `IN` list of
   more than 3 inlined params).
 - A column called `id` that does not identify a row reads two rows as one.
-- Savepoints are not followed: locks released by a rolled back savepoint stay listed.
+- A statement that failed under a savepoint Ecto does not show, with nothing after it,
+  reads as an abort.
 - Two dynamic repos of one module read as one; two repos on one database as two.
 - Mode upgrades of one row (share, then update) are not reported.
 - A dropped `commit` reads as `lost`, and a dropped query as a silence.

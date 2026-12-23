@@ -129,8 +129,9 @@ defmodule PhoenixDevToolbar.Report.Markdown do
 
   defp lock_words(lock) do
     tables = if lock.tables == [], do: "", else: " " <> Enum.join(lock.tables, ", ")
+    row = if lock.row, do: " " <> lock.row
     result = if lock.result != :acquired, do: " (#{lock.result})"
-    code("#{lock.mode}#{tables}") <> "#{result}"
+    code("#{lock.mode}#{tables}#{row}") <> "#{result}"
   end
 
   defp finding_lines(%{findings: []}), do: []

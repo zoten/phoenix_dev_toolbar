@@ -16,8 +16,7 @@ defmodule PhoenixDevToolbar.LocksTest do
             {"FOR SHARE", :for_share, nil},
             {"FOR KEY SHARE", :for_key_share, nil},
             {"for update nowait", :for_update, :nowait},
-            {"FOR SHARE SKIP LOCKED", :for_share, :skip_locked},
-            {"LOCK IN SHARE MODE", :for_share, nil}
+            {"FOR SHARE SKIP LOCKED", :for_share, :skip_locked}
           ] do
         assert locks(~s|SELECT u0."id" FROM "users" AS u0 #{clause}|) ==
                  [{mode, :row, ["users"], option}],

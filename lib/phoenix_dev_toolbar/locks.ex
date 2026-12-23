@@ -39,25 +39,29 @@ defmodule PhoenixDevToolbar.Locks do
           option: option(),
           write: :update | :delete | :upsert | nil,
           key: {String.t(), boolean()} | nil,
-          ids: [id_value()] | nil
+          ids: [value()] | nil,
+          others: [{String.t(), [value()]}],
+          counted: :all | :positive | :no
         }
 
   @typedoc """
-  One value the WHERE compares the `id` column with: a literal, a param, or an
-  array param (`= ANY($1)`). `ids` is nil when the statement does not surely
-  name its rows that way.
+  One value the WHERE compares a column with: a literal, a param, or an array
+  param (`= ANY($1)`). `ids` (of the `id` column) is nil when the statement does
+  not surely name its rows that way; `others` are the other columns compared.
+  `counted` says what the statement's row count proves of this lock: both ways
+  (`:all`), only that it was taken (`:positive`), or nothing (`:no`).
   """
-  @type id_value ::
+  @type value ::
           {:literal, integer() | String.t()} | {:param, pos_integer()} | {:any, pos_integer()}
 
   @typedoc "`key` of an advisory lock: its arguments as text, and whether they hold params."
   @type unlock :: :all | {String.t(), boolean()} | nil
 
-  @type result :: %{locks: [lock()], unlocks: [unlock()]}
+  @type result :: %{locks: [lock()], unlocks: [unlock()], writes?: boolean()}
 
-  @none %{locks: [], unlocks: []}
+  @none %{locks: [], unlocks: [], writes?: false}
   # Only these words make tokenizing worth it (matched on the downcased SQL).
-  @hints ["update", "delete", "for", "lock", "advisory"]
+  @hints ["update", "delete", "for", "lock", "advisory", "insert", "merge", "truncate"]
   @truncated " [truncated]"
 
   @row_modes [:for_update, :for_no_key_update, :for_share, :for_key_share]
@@ -86,6 +90,7 @@ defmodule PhoenixDevToolbar.Locks do
   @after_where ~w(order group limit offset for returning window having union intersect
                   except lock fetch)
   @opaque_words ~w(or select case)
+  @write_verbs ~w(insert update delete merge)
 
   @table_modes %{
     "access share" => :access_share,
@@ -202,46 +207,89 @@ defmodule PhoenixDevToolbar.Locks do
     body = String.replace_suffix(sql, @truncated, "")
     tree = body |> tokens() |> tree()
 
+    case plan_only?(tree) do
+      true -> @none
+      false -> parse_tree(tree, sql, tail)
+    end
+  end
+
+  # EXPLAIN without ANALYZE plans the statement: no row is locked.
+  defp plan_only?([{:w, "explain"} | rest]),
+    do: not Enum.any?(rest, &(&1 in [{:w, "analyze"}, {:w, "analyse"}, {:g, [{:w, "analyze"}]}]))
+
+  defp plan_only?(_tree), do: false
+
+  defp parse_tree(tree, sql, tail) do
     {locks, unlocks} =
       tree
       |> split(:semi)
-      |> Enum.reduce({[], []}, &statement/2)
+      |> Enum.reduce({[], []}, &statement(&1, &2, counting(&1)))
 
     locks = locks |> Enum.reverse() |> with_tail(tree, sql, tail)
-    %{locks: locks, unlocks: Enum.reverse(unlocks)}
+    %{locks: locks, unlocks: Enum.reverse(unlocks), writes?: writes?(tree)}
   end
+
+  # What the row count of this statement proves of its own locks and of those of
+  # its subqueries. Under a write, rows written were locked rows read.
+  defp counting([{:w, verb} | _]) when verb in ["update", "delete"], do: {:all, :positive}
+  # ON CONFLICT DO NOTHING inserts no row yet may have locked some.
+  defp counting([{:w, "insert"} | _]), do: {:positive, :positive}
+
+  defp counting(_tokens), do: {:all, :no}
+
+  defp writes?(tokens), do: writes?(tokens, nil)
+
+  defp writes?([], _previous), do: false
+
+  defp writes?([{:g, inner} = group | rest], _previous),
+    do: writes?(inner, nil) or writes?(rest, group)
+
+  defp writes?([{:w, word} = token | rest], previous) when word in @write_verbs,
+    do: statement_start?(previous) or writes?(rest, token)
+
+  defp writes?([token | rest], _previous), do: writes?(rest, token)
 
   ## Statements. Accumulators are reversed.
 
   # One query level: its subqueries first (they run first), then itself.
-  defp statement(tokens, acc) do
-    {locks, unlocks} = advisory(tokens, children(tokens, acc))
+  # `{own, below}` is what the row count proves here and in the levels below.
+  defp statement(tokens, acc, {own_count, below}) do
+    {locks, unlocks} = advisory(tokens, children(tokens, acc, below))
 
     own =
-      [&for_clauses/1, &share_mode/1, &lock_table/1, &writes/1]
+      [&for_clauses/1, &share_of_tables/1, &writes/1]
       |> Enum.flat_map(& &1.(tokens))
       |> inherit(locks)
-      |> Enum.map(&%{&1 | ids: ids(tokens, &1)})
+      |> named_rows(tokens)
+      |> Enum.map(&%{&1 | counted: own_count})
 
     {Enum.reverse(own, locks), unlocks}
   end
 
-  defp children(tokens, acc) do
+  defp children(tokens, acc, below) do
     Enum.reduce(tokens, acc, fn
-      {:g, inner}, acc -> inner |> split(:semi) |> Enum.reduce(acc, &statement/2)
-      _token, acc -> acc
+      {:g, inner}, acc ->
+        inner |> split(:semi) |> Enum.reduce(acc, &statement(&1, &2, {below, below}))
+
+      _token, acc ->
+        acc
     end)
   end
 
   # A write of rows a subquery already locked with SKIP LOCKED or NOWAIT never
-  # waits for them.
+  # waits for them. The subqueries' locks are looked up once by their tables.
+  defp inherit([], _inner), do: []
+
   defp inherit(own, inner) do
+    spared =
+      for %{option: option, tables: tables} <- inner,
+          option in [:skip_locked, :nowait],
+          into: %{},
+          do: {tables, option}
+
     Enum.map(own, fn
       %{mode: :write, tables: tables} = lock ->
-        case Enum.find(inner, &(&1.option in [:skip_locked, :nowait] and &1.tables == tables)) do
-          nil -> lock
-          %{option: option} -> %{lock | option: option}
-        end
+        %{lock | option: Map.get(spared, tables, lock.option)}
 
       lock ->
         lock
@@ -315,20 +363,22 @@ defmodule PhoenixDevToolbar.Locks do
       option: option,
       write: nil,
       key: nil,
-      ids: nil
+      ids: nil,
+      others: [],
+      counted: :all
     }
 
-  # MySQL's `LOCK IN SHARE MODE`.
-  defp share_mode(tokens) do
-    case contains?(tokens, [{:w, "lock"}, {:w, "in"}, {:w, "share"}, {:w, "mode"}]) do
-      true -> [row_lock(:for_share, locked_tables(nil, level_tables(tokens)), nil)]
-      false -> []
+  # `LOCK` and `TRUNCATE`, the statements that name their tables to lock them.
+  defp share_of_tables(tokens), do: lock_table(tokens) ++ truncate(tokens)
+
+  defp truncate([{:w, "truncate"} | rest]) do
+    case rest |> skip_words(["table", "only"]) |> names() do
+      {[_ | _] = names, _rest} -> [%{row_lock(:access_exclusive, names, nil) | scope: :table}]
+      _unknown -> []
     end
   end
 
-  defp contains?(tokens, needle) do
-    List.starts_with?(tokens, needle) or (tokens != [] and contains?(tl(tokens), needle))
-  end
+  defp truncate(_tokens), do: []
 
   # LOCK [TABLE] [ONLY] a, b [IN x MODE] [NOWAIT], the whole statement.
   defp lock_table([{:w, "lock"} | rest]) do
@@ -376,7 +426,7 @@ defmodule PhoenixDevToolbar.Locks do
       statement_start?(previous) ->
         writes(rest, token, insert, target(rest, :update) ++ acc)
 
-      insert != nil and previous in [{:w, "do"}, {:w, "key"}] ->
+      insert != nil and previous == {:w, "do"} ->
         writes(rest, token, nil, [write_lock(:upsert, [insert]) | acc])
 
       true ->
@@ -477,19 +527,67 @@ defmodule PhoenixDevToolbar.Locks do
 
   ## The rows a level names
 
-  # The values its WHERE compares the `id` of its only table with, ANDed with
-  # anything else. An OR, a subquery, a CASE or a second table: nil.
-  defp ids(tokens, %{scope: :row, tables: [table], write: write}) when write != :upsert do
-    with {:ok, alias_name} <- sole_table(tokens, table, write),
-         {:ok, where} <- where(tokens),
-         false <- opaque?(where) do
-      where |> conjuncts() |> Enum.find_value(&id_equality(&1, {table, alias_name}))
-    else
-      _unknown -> nil
+  # The equalities its WHERE ANDs on its only table. The level is read once,
+  # however many locks it has.
+  defp named_rows([], _tokens), do: []
+
+  defp named_rows(locks, tokens) do
+    where =
+      with {:ok, where} <- where(tokens),
+           false <- opaque?(where) do
+        conjuncts(where)
+      else
+        _unknown -> []
+      end
+
+    name_rows(locks, where, tokens)
+  end
+
+  defp name_rows(locks, [], _tokens), do: locks
+
+  # One look at the level per table and verb, however many locks share them: a
+  # hostile statement has a thousand.
+  defp name_rows(locks, where, tokens) do
+    {locks, _seen} =
+      Enum.map_reduce(locks, %{}, fn
+        %{scope: :row, tables: [table], write: write} = lock, seen when write != :upsert ->
+          {named, seen} = named(seen, {table, write}, where, tokens)
+          {Map.merge(lock, named), seen}
+
+        lock, seen ->
+          {lock, seen}
+      end)
+
+    locks
+  end
+
+  defp named(seen, {table, write} = key, where, tokens) do
+    case seen do
+      %{^key => named} ->
+        {named, seen}
+
+      _new ->
+        named =
+          case sole_table(tokens, table, write) do
+            {:ok, alias_name} -> equalities(where, {table, alias_name})
+            :error -> %{}
+          end
+
+        {named, Map.put(seen, key, named)}
     end
   end
 
-  defp ids(_tokens, _lock), do: nil
+  defp equalities(where, table) do
+    found = Enum.flat_map(where, &equality(&1, table))
+
+    ids =
+      Enum.find_value(found, fn
+        {"id", values} -> values
+        _other -> nil
+      end)
+
+    %{ids: ids, others: Enum.reject(found, &match?({"id", _}, &1))}
+  end
 
   defp sole_table(tokens, table, write) do
     joined? = Enum.any?(tokens, &(&1 in [{:w, "join"}, {:w, "using"}]))
@@ -543,22 +641,26 @@ defmodule PhoenixDevToolbar.Locks do
     end)
   end
 
-  # `id = v`, `v = id`, `id = ANY($1)` or `id IN (v, ...)`: the values, or nil.
-  defp id_equality(tokens, table) do
-    case id_column(tokens, table) do
-      {:ok, rest} -> compared(rest)
+  # `column = v`, `v = column`, `column = ANY($1)` or `column IN (v, ...)`:
+  # `[{column, values}]`, else `[]`.
+  defp equality(tokens, table) do
+    case column(tokens, table) do
+      {:ok, name, rest} -> found(name, compared(rest))
       :error -> reversed_equality(tokens, table)
     end
   end
 
-  defp reversed_equality([value, {:o, "="} | column], table) do
-    case id_column(column, table) do
-      {:ok, []} -> values([[value]])
-      _other -> nil
+  defp reversed_equality([value, {:o, "="} | rest], table) do
+    case column(rest, table) do
+      {:ok, name, []} -> found(name, values([[value]]))
+      _other -> []
     end
   end
 
-  defp reversed_equality(_tokens, _table), do: nil
+  defp reversed_equality(_tokens, _table), do: []
+
+  defp found(_name, nil), do: []
+  defp found(name, values), do: [{name, values}]
 
   defp compared([{:o, "="}, {:w, "any"}, {:g, [{:p, "$" <> position} | casts]}]) do
     case casts?(casts) do
@@ -571,25 +673,26 @@ defmodule PhoenixDevToolbar.Locks do
   defp compared([{:w, "in"}, {:g, list}]), do: list |> split(:comma) |> values()
   defp compared(_tokens), do: nil
 
-  # `id`, `alias.id`, `table.id` or `schema.table.id`: {:ok, what follows}.
-  defp id_column([{kind, schema}, :dot, {other, name}, :dot, {last, "id"} | rest], {table, _})
+  # `column`, `alias.column`, `table.column` or `schema.table.column`:
+  # {:ok, name, what follows}.
+  defp column([{kind, schema}, :dot, {other, name}, :dot, {last, column} | rest], {table, _})
        when kind in [:w, :q] and other in [:w, :q] and last in [:w, :q] do
     case schema <> "." <> name == table do
-      true -> {:ok, rest}
+      true -> {:ok, column, rest}
       false -> :error
     end
   end
 
-  defp id_column([{kind, qualifier}, :dot, {last, "id"} | rest], {table, alias_name})
+  defp column([{kind, qualifier}, :dot, {last, column} | rest], {table, alias_name})
        when kind in [:w, :q] and last in [:w, :q] do
     case qualifier in [table, alias_name] do
-      true -> {:ok, rest}
+      true -> {:ok, column, rest}
       false -> :error
     end
   end
 
-  defp id_column([{kind, "id"} | rest], _table) when kind in [:w, :q], do: {:ok, rest}
-  defp id_column(_tokens, _table), do: :error
+  defp column([{kind, column} | rest], _table) when kind in [:w, :q], do: {:ok, column, rest}
+  defp column(_tokens, _table), do: :error
 
   # Every value must be read: a part of the set would prove rows differ.
   defp values(lists) do
@@ -700,11 +803,17 @@ defmodule PhoenixDevToolbar.Locks do
   # Comma separated names: {names, rest}.
   defp names(tokens, acc \\ []) do
     case name(tokens) do
-      {found, [:comma | rest]} -> names(rest, [found | acc])
-      {found, rest} -> {Enum.reverse([found | acc]), rest}
+      {found, rest} -> more_names(descendants(rest), [found | acc])
       nil -> {Enum.reverse(acc), tokens}
     end
   end
+
+  defp more_names([:comma | rest], acc), do: rest |> skip_words(["only"]) |> names(acc)
+  defp more_names(rest, acc), do: {Enum.reverse(acc), rest}
+
+  # `a *`: the table and its descendants.
+  defp descendants([{:o, "*"} | rest]), do: rest
+  defp descendants(rest), do: rest
 
   ## The tail of a cut statement
 
@@ -820,8 +929,8 @@ defmodule PhoenixDevToolbar.Locks do
     scan(rest, [{:s, text} | acc])
   end
 
-  defp scan(<<c, rest::binary>>, acc) when c in [?", ?`] do
-    {text, rest} = quoted(rest, c, [])
+  defp scan(<<?", rest::binary>>, acc) do
+    {text, rest} = quoted(rest, ?", [])
     scan(rest, [{:q, text} | acc])
   end
 

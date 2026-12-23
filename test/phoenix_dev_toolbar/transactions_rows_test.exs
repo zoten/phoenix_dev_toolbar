@@ -109,9 +109,7 @@ defmodule PhoenixDevToolbar.TransactionsRowsTest do
     assert [%{kind: :opposite_order, text: text, seqs: [11, 12, 31, 32]}] = findings(events)
     refute text =~ "tables only"
 
-    assert text =~
-             "takes a write lock (UPDATE) on accounts id = 1 then a write lock (UPDATE) " <>
-               "on accounts id = 2"
+    assert text =~ "transaction #10 locks accounts id = 1 then accounts id = 2"
   end
 
   test "none for other rows" do
@@ -151,7 +149,7 @@ defmodule PhoenixDevToolbar.TransactionsRowsTest do
     assert [%{kind: :waited, text: text}] =
              Enum.filter(findings(holder ++ waiter), &(&1.kind == :waited))
 
-    assert text =~ "asked for a write lock (UPDATE) on accounts id = 1"
+    assert text =~ "waited 250 ms for accounts id = 1: query #3 got its write lock (UPDATE)"
     assert text =~ "had held a FOR UPDATE lock on accounts id = 1"
 
     other = [query(3, :b, 301, @update, took: 250, queued: true, where: [{3, 2}])]

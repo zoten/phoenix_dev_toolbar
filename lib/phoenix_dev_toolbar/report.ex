@@ -489,12 +489,19 @@ defmodule PhoenixDevToolbar.Report do
   anything; else nil, and `id = [REDACTED]` when `id` is a redacted key. `rows`
   is the query's redacted params preview.
 
+  `released_by` is what ended it: `:transaction_end`, `:error` (Postgres drops a
+  transaction's locks at once when a statement fails, unless a savepoint took the
+  error), `:rollback_to_savepoint`, `:unlock` (advisory session locks), nil while
+  it is held or unknown. `held_certain: false` says an error that may not have
+  reached the database could have ended it sooner.
+
   `requested_us` is when the query was sent, from the end of `begin`;
   `duration_us` its whole time, any wait included; `held_us` from the end of the
   query to the transaction's end (for an `:open` or `:lost` one, to the last
   statement seen: at least that long). `result` is `:acquired`, `:none` (no row,
   nothing locked), `:failed`, or `:unknown` (a `pg_try_advisory_*`, whose answer
-  is not captured). Unknown times are nil, never guessed.
+  is not captured, or a lock below the top level of its statement, of which the
+  row count says nothing). Unknown times are nil, never guessed.
   """
   @type lock :: %{
           order: pos_integer(),
@@ -510,6 +517,8 @@ defmodule PhoenixDevToolbar.Report do
           requested_us: non_neg_integer() | nil,
           duration_us: non_neg_integer(),
           held_us: non_neg_integer() | nil,
+          held_certain: boolean(),
+          released_by: :transaction_end | :error | :rollback_to_savepoint | :unlock | nil,
           result: :acquired | :none | :failed | :unknown,
           sql: String.t() | nil
         }
@@ -560,7 +569,10 @@ defmodule PhoenixDevToolbar.Report do
   its times are nil.
 
   `held_us` is from the end of `begin`, when the connection was had, to the end
-  of the last statement: the time the connection and the locks were held.
+  of the last statement: the time the connection and the locks were held. That
+  of an `:open` one ends at its last statement; `open_for_us` is how long it has
+  been open now, nil unless it is `:open` and its process alive. `locks_note`
+  says why `locks` is empty for a repo other than Postgres, else nil.
   `sql_us` is the time in statements and `idle_us` the rest, spent in Elixir;
   `longest_gap` is the longest silence and the query before it. `queries` counts
   statements but `begin`, `commit` and `rollback`. `retry_of` is the `seq` of
@@ -582,6 +594,8 @@ defmodule PhoenixDevToolbar.Report do
           required(:held_us) => non_neg_integer() | nil,
           required(:sql_us) => non_neg_integer() | nil,
           required(:idle_us) => non_neg_integer() | nil,
+          required(:open_for_us) => non_neg_integer() | nil,
+          required(:locks_note) => String.t() | nil,
           required(:longest_gap) => %{us: non_neg_integer(), after_seq: pos_integer()} | nil,
           required(:queries) => non_neg_integer(),
           required(:locks) => [lock()],
@@ -604,11 +618,13 @@ defmodule PhoenixDevToolbar.Report do
           partial: boolean(),
           held_us: non_neg_integer() | nil,
           idle_us: non_neg_integer() | nil,
+          open_for_us: non_neg_integer() | nil,
           queries: non_neg_integer(),
           locks: [
             %{
               mode: atom(),
               tables: [String.t()],
+              row: String.t() | nil,
               held_us: non_neg_integer() | nil,
               result: atom()
             }
@@ -1168,8 +1184,9 @@ defmodule PhoenixDevToolbar.Report do
   Options: `children:`; `sort:` `:time` (default, oldest first), `:longest`
   (`held_us`) or `:idle` (`idle_us`); `locks_only:` (only those with a lock or a
   finding); `limit:`; `verbose:` (add `statements`). Findings about a query in
-  no transaction are in `lock_findings/2`. On SQLite transactions are read, row
-  locks are not (it has none).
+  no transaction are in `lock_findings/2`. Locks are read for Postgres repos
+  only: other repos have their transactions and times, with `locks: []` and a
+  `locks_note`.
 
   Only what the page's processes ran is read: locks of untracked processes (a
   background job, another node), foreign key locks and those taken in triggers
@@ -1196,7 +1213,7 @@ defmodule PhoenixDevToolbar.Report do
   `t:lock_finding/0`), those of queries in no transaction included. Options:
   `children:` and `limit:` (default #{@lock_findings}, `nil` for all). `[]` does
   not mean no contention: see `transactions/2` for what is not seen, and
-  `lock_conflicts/1` for the other pages.
+  `lock_conflicts/1` for the other pages. Locks are read for Postgres repos only.
   """
   @spec lock_findings(target(), keyword()) :: [lock_finding()]
   def lock_findings(target, opts \\ []) do
@@ -1227,12 +1244,18 @@ defmodule PhoenixDevToolbar.Report do
       #      sides: [%{path: "/transfer", callback: :handle_event, ...}], ...}, ...]
   """
   @spec lock_conflicts([recent_errors_opt()]) :: [lock_conflict()]
-  def lock_conflicts(opts \\ []) do
+  def lock_conflicts(opts \\ []), do: opts |> lock_conflicts_read() |> elem(0)
+
+  @doc false
+  # `lock_conflicts/1` and how much was read for it.
+  @spec lock_conflicts_read([recent_errors_opt()]) ::
+          {[lock_conflict()], %{pages: non_neg_integer(), transactions: non_neg_integer()}}
+  def lock_conflicts_read(opts) do
     all = all_sessions()
 
     case cursor(all, opts[:since]) do
       :none ->
-        []
+        {[], %{pages: 0, transactions: 0}}
 
       {after_us, own_page} ->
         all
@@ -1492,6 +1515,8 @@ defmodule PhoenixDevToolbar.Report do
       held_us: txn.held_us,
       sql_us: txn.sql_us,
       idle_us: txn.idle_us,
+      open_for_us: txn.open_for_us,
+      locks_note: txn.locks_note,
       longest_gap: txn.longest_gap && Map.take(txn.longest_gap, [:us, :after_seq]),
       queries: txn.count,
       locks: Enum.map(txn.locks, &lock_item/1),
@@ -1542,6 +1567,8 @@ defmodule PhoenixDevToolbar.Report do
       requested_us: Map.get(lock, :requested_us),
       duration_us: lock.duration,
       held_us: Map.get(lock, :held_us),
+      held_certain: Map.get(lock, :held_certain, true),
+      released_by: Map.get(lock, :released_by),
       result: lock.result,
       sql: lock.sql
     }
@@ -1570,13 +1597,13 @@ defmodule PhoenixDevToolbar.Report do
 
   defp transaction_brief(transaction, _brief) do
     transaction
-    |> Map.take([:sid, :seq, :outcome, :partial, :held_us, :idle_us, :queries])
+    |> Map.take([:sid, :seq, :outcome, :partial, :held_us, :idle_us, :open_for_us, :queries])
     |> Map.merge(Map.take(transaction, [:callback, :event, :origin]))
     |> Map.merge(%{
       locks:
         transaction.locks
         |> Enum.take(@summary_locks)
-        |> Enum.map(&Map.take(&1, [:mode, :tables, :held_us, :result])),
+        |> Enum.map(&Map.take(&1, [:mode, :tables, :row, :held_us, :result])),
       locks_total: length(transaction.locks)
     })
   end
@@ -1615,12 +1642,15 @@ defmodule PhoenixDevToolbar.Report do
          }}
       end
 
-    Enum.map(shown, fn finding ->
-      sides = Enum.map(finding.sides, &lock_side(&1, by_seq, by_id, built.queries, pages))
-      at = finding.seqs |> Enum.map(&by_seq[&1].at) |> Enum.max()
+    conflicts =
+      Enum.map(shown, fn finding ->
+        sides = Enum.map(finding.sides, &lock_side(&1, by_seq, by_id, built.queries, pages))
+        at = finding.seqs |> Enum.map(&by_seq[&1].at) |> Enum.max()
 
-      finding |> finding_item() |> Map.merge(%{at: datetime(at), sides: sides})
-    end)
+        finding |> finding_item() |> Map.merge(%{at: datetime(at), sides: sides})
+      end)
+
+    {conflicts, %{pages: length(sessions), transactions: length(built.transactions)}}
   end
 
   defp side_seq({:txn, _id, seq}), do: seq

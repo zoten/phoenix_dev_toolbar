@@ -29,6 +29,9 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
   # result: the ones a finding names are always kept.
   @transaction_locks 30
   @side_locks 10
+  @page_findings 20
+  # Carried by every locks answer, empty or not (ADR 20).
+  @unseen "Not seen: locks of untracked processes (jobs, other nodes, psql), foreign key and unique index locks, triggers and functions, repos other than Postgres, a row named otherwise than by id or the same SQL, a search_path set outside the transaction. An empty answer does not mean no contention."
 
   @sid_prop %{
     "type" => "string",
@@ -167,7 +170,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       tool(
         "page_transactions",
         "List a page's transactions and locks",
-        "Use it for a deadlock, a lock timeout, a page that blocks others or waits, or a transaction open too long. The database transactions of a page, grouped from its queries: outcome (commit, rollback, open, lost), how long each held its connection, and locks, the database locks in the order they were taken (order). mode: for_update, for_no_key_update, for_share, for_key_share; write is the row lock an UPDATE, DELETE or upsert takes without saying so (explicit false); table lock modes; exclusive or shared advisory locks (scope advisory_xact ends with the transaction, advisory_session only with an unlock). tables is empty when unknown; row names the rows by id (id = 1) when the WHERE surely does, the same row across different statements (a Repo.update and a SELECT FOR UPDATE), else null; rows is the redacted params preview. held_us is the time from the end of begin to the last statement; on a lock, from the end of its query to the release. idle_us is the part of held_us with no SQL running (Elixir holding the locks), longest_gap the longest such silence and after which query. requested_us is when the lock was asked for, from the end of begin; duration_us of a lock includes any wait. null means unknown, never zero. findings says what is wrong, one sentence each, with certain: true for what the database said or the statements prove, false for an inference from timing or order (waited, opposite_order), which the text words as likely. Findings about other pages come from lock_conflicts. Not seen: locks of processes the toolbar does not track (background jobs, other nodes, a psql session), foreign key and unique index locks, triggers and functions, so no finding does not mean no contention. SQLite has no row locks: transactions only. Rows are compact (sql cut to 160 bytes, no statements): pass verbose: true for every statement.",
+        "Use it for a deadlock, a lock timeout, a page that blocks others or waits, or a transaction open too long. The database transactions of a page, grouped from its queries: outcome (commit, rollback, open, lost), how long each held its connection, and locks, the database locks in the order they were taken (order). mode: for_update, for_no_key_update, for_share, for_key_share; write is the row lock an UPDATE, DELETE or upsert takes without saying so (explicit false); table lock modes; exclusive or shared advisory locks (scope advisory_xact ends with the transaction, advisory_session only with an unlock). Locks are read for Postgres repos only (locks_note says so otherwise). released_by says what ended a lock (transaction_end, error, rollback_to_savepoint, unlock), held_certain false that it may have ended sooner; result unknown that the row count cannot tell. open_for_us is how long an open transaction has been open now, while held_us of an open one ends at its last statement. tables is empty when unknown; row names the rows by id (id = 1) when the WHERE surely does, the same row across different statements (a Repo.update and a SELECT FOR UPDATE), else null; rows is the redacted params preview. held_us is the time from the end of begin to the last statement; on a lock, from the end of its query to the release. idle_us is the part of held_us with no SQL running (Elixir holding the locks), longest_gap the longest such silence and after which query. requested_us is when the lock was asked for, from the end of begin; duration_us of a lock includes any wait. null means unknown, never zero. findings says what is wrong, one sentence each, with certain: true for what the database said or the statements prove, false for an inference from timing or order (waited, opposite_order), which the text words as likely. Findings come most severe first, then by time lost; findings_total counts them all. Findings about other pages come from lock_conflicts. Not seen: locks of processes the toolbar does not track (background jobs, other nodes, a psql session), foreign key and unique index locks, triggers and functions, so no finding does not mean no contention. Tables with one name picked by a search_path set outside the transaction read as one. Rows are compact (sql cut to 160 bytes, no statements): pass verbose: true for every statement.",
         Map.merge(page_props(), %{
           "limit" => int_prop("Maximum transactions to return.", 1, 100, 20),
           "offset" => offset_prop(),
@@ -193,7 +196,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       tool(
         "lock_conflicts",
         "Find lock conflicts across pages",
-        "Use it first for a deadlock, a lock timeout, a page blocking others or a transaction open too long: the other side is usually another tab or user, which no page tool shows. Lock findings across every captured page, most severe first: deadlock, lock_timeout and serialization (the database said so), waited (a lock query ended as the transaction holding the same row did), opposite_order (two processes take the same two locks the other way round: the usual cause of a deadlock), session_advisory, lock_outside_transaction (released at once) and held_idle (locks held with no SQL running). text is one sentence you can quote. certain: false is an inference from timing or order, never a fact. sides name each page (path, sid, panel_url), the query (seq) and its transaction (txn), the callback, event and origin, and its locks in order (row names the rows by id when known) with held_us (on a lock, from the end of its query to the release) and requested_us (from the end of begin). Not seen: locks of processes the toolbar does not track (background jobs, other nodes, a psql session), foreign key and unique index locks, triggers and functions, so an empty result does not mean no contention. SQLite has no row locks.",
+        "Use it first for a deadlock, a lock timeout, a page blocking others or a transaction open too long: the other side is usually another tab or user, which no page tool shows. Lock findings across every captured page, most severe first: deadlock, lock_timeout and serialization (the database said so), waited (a lock query ended as the transaction holding the same row did), opposite_order (two processes take the same two locks the other way round: the usual cause of a deadlock), session_advisory, lock_outside_transaction (released at once) and held_idle (locks held with no SQL running). text is one sentence you can quote. certain: false is an inference from timing or order, never a fact. sides name each page (path, sid, panel_url), the query (seq) and its transaction (txn), the callback, event and origin, and its locks in order (row names the rows by id when known) with held_us (on a lock, from the end of its query to the release) and requested_us (from the end of begin). Not seen: locks of processes the toolbar does not track (background jobs, other nodes, a psql session), foreign key and unique index locks, triggers and functions, so an empty result does not mean no contention. Locks are read for Postgres repos only. note says what was read.",
         %{
           "since" => %{
             "type" => "string",
@@ -509,8 +512,10 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
          {:ok, locks_only} <- bool_arg(args, "locks_only"),
          {:ok, verbose} <- bool_arg(args, "verbose"),
          {:ok, sid} <- resolve(args) do
-      all = Report.transactions(sid, sort: sort, locks_only: locks_only, verbose: verbose)
+      read = Report.transactions(sid, sort: sort, verbose: verbose)
+      all = locked(read, locks_only)
       shown = all |> Enum.drop(offset) |> Enum.take(limit)
+      findings = Report.lock_findings(sid, limit: nil)
 
       {:ok,
        %{
@@ -518,7 +523,9 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
          "panel_url" => panel_url(opts, sid),
          "total" => length(all),
          "returned" => length(shown),
-         "findings" => Report.lock_findings(sid),
+         "findings" => Enum.take(findings, @page_findings),
+         "findings_total" => length(findings),
+         "note" => note(1, length(read)),
          "transactions" => Enum.map(shown, &compact_transaction(&1, verbose))
        }}
     end
@@ -529,7 +536,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
          {:ok, limit} <- int_arg(args, "limit", 20, 1, 50),
          {:ok, offset} <- offset_arg(args),
          {:ok, verbose} <- bool_arg(args, "verbose") do
-      all = Report.lock_conflicts(Keyword.put(since, :limit, nil))
+      {all, read} = Report.lock_conflicts_read(Keyword.put(since, :limit, nil))
 
       shown =
         all
@@ -539,7 +546,13 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
           %{conflict | sides: Enum.map(conflict.sides, &side(&1, conflict.seqs, verbose, opts))}
         end)
 
-      {:ok, %{"total" => length(all), "returned" => length(shown), "conflicts" => shown}}
+      {:ok,
+       %{
+         "total" => length(all),
+         "returned" => length(shown),
+         "note" => note(read.pages, read.transactions),
+         "conflicts" => shown
+       }}
     end
   end
 
@@ -587,6 +600,14 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       {:ok, %{"total" => length(all), "returned" => length(errors), "errors" => errors}}
     end
   end
+
+  defp locked(transactions, false), do: transactions
+
+  defp locked(transactions, true),
+    do: Enum.filter(transactions, &(&1.locks != [] or &1.findings != []))
+
+  defp note(pages, transactions),
+    do: "Read #{pages} page(s) and #{transactions} transaction(s). " <> @unseen
 
   # Without an explicit sid, a newest capture that cannot be read (a curl, a dead
   # render, a closed tab) yields to the newest page at the same path with a live

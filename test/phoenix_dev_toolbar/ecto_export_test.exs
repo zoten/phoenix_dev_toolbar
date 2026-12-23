@@ -62,7 +62,14 @@ defmodule PhoenixDevToolbar.EctoExportTest do
     assert [first, update, _commit] = build(events, :full)["queries"]
     assert first["txn"] == 1
     assert update["txn"] == 1
-    assert update["lock"] == %{"mode" => "write", "tables" => ["users"], "explicit" => false}
+
+    assert update["lock"] == %{
+             "mode" => "write",
+             "tables" => ["users"],
+             "explicit" => false,
+             "row" => nil
+           }
+
     assert json_safe?(update)
   end
 

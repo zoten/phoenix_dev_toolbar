@@ -25,6 +25,15 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
     Repo.query!("INSERT INTO txn_owners VALUES (1, 'Ada'), (2, 'Grace')")
     Repo.query!("INSERT INTO txn_accounts VALUES (1, 100, 1), (2, 100, 2)")
 
+    Repo.query!("CREATE TABLE txn_jobs (id int PRIMARY KEY, state int)")
+    Repo.query!("INSERT INTO txn_jobs VALUES (1, 0)")
+    Repo.query!("CREATE TABLE txn_parents (id int PRIMARY KEY, n int)")
+    Repo.query!("INSERT INTO txn_parents VALUES (1, 0), (2, 0)")
+
+    Repo.query!(
+      "CREATE TABLE txn_children (id int PRIMARY KEY, parent int REFERENCES txn_parents)"
+    )
+
     Repo.query!("""
     CREATE TABLE txn_wallets (id uuid PRIMARY KEY, balance int, lock_version int,
       inserted_at timestamp, updated_at timestamp)
@@ -206,7 +215,7 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
 
     assert %{option: :nowait, result: :failed, held_us: nil} = lock
     assert [%{kind: :lock_timeout, certain: true, text: text}] = Report.lock_findings(b)
-    assert text =~ "A NOWAIT lock failed (55P03)"
+    assert text =~ "NOWAIT failed (55P03)"
     refute :waited in kinds(Report.lock_conflicts())
   end
 
@@ -243,8 +252,8 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
 
     conflicts = Report.lock_conflicts()
     assert [%{kind: :deadlock, certain: true} = deadlock] = Enum.take(conflicts, 1)
-    assert deadlock.text =~ "chosen as the victim"
-    assert deadlock.text =~ ~r/query #\d+ at .*DemoWeb.Bank.move\/4/
+    assert deadlock.text =~ "may be another (foreign key"
+    assert deadlock.text =~ ~r/query #\d+ \(test\/support\/demo_bank.ex:\d+\)/
 
     assert [%{certain: false, text: text, sides: [_, _]}] =
              Enum.filter(conflicts, &(&1.kind == :opposite_order))
@@ -370,9 +379,7 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
     assert [%{kind: :opposite_order, text: text}] = Report.lock_conflicts()
     refute text =~ "tables only"
 
-    assert text =~
-             "takes a write lock (UPDATE) on txn_accounts id = 1 then a write lock (UPDATE) " <>
-               "on txn_accounts id = 2"
+    assert text =~ "locks txn_accounts id = 1 then txn_accounts id = 2"
 
     print("repo_update_opposite", "lock_conflicts", %{})
   end
@@ -397,7 +404,7 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
                Bank.deposit(account, 1)
              end)
 
-    assert text =~ "asked for a write lock (UPDATE) on txn_accounts id = 2"
+    assert text =~ "for txn_accounts id = 2: query"
     assert text =~ "had held a FOR UPDATE lock on txn_accounts id = 2"
     print("repo_update_wait", "lock_conflicts", %{})
   end
@@ -461,5 +468,287 @@ defmodule PhoenixDevToolbar.TransactionsPostgresTest do
              "id = " <> uuid,
              "id in (1, 2)"
            ]
+  end
+
+  # Whether another connection can lock the account's row now.
+  defp free?(id) do
+    fn ->
+      try do
+        Bank.lock_nowait(id) == [id]
+      rescue
+        Postgrex.Error -> false
+      end
+    end
+    |> Task.async()
+    |> Task.await(5_000)
+  end
+
+  defp findings(sid, kind), do: Enum.filter(Report.lock_findings(sid), &(&1.kind == kind))
+  defp released(sid), do: for(t <- Report.transactions(sid), l <- t.locks, do: l.released_by)
+
+  test "an error drops the transaction's locks at once", %{a: sid} do
+    test = self()
+
+    task =
+      on_page(sid, fn ->
+        Repo.transaction(fn ->
+          Bank.lock(1)
+          {:error, _} = Repo.query("SELECT 1/0")
+          send(test, :failed)
+          step(:release)
+        end)
+      end)
+
+    assert_receive :failed, 5_000
+    # What the database says while the transaction is still open.
+    assert free?(1)
+    hold(150)
+    release(task)
+
+    assert [%{locks: [%{released_by: :error, held_us: held}]}] = Report.transactions(sid)
+    assert held < 100_000
+    assert findings(sid, :held_idle) == []
+  end
+
+  test "claiming a job with SKIP LOCKED in a write is no finding", %{a: sid} do
+    run(sid, fn ->
+      Repo.query!(
+        "UPDATE txn_jobs SET state = 1 WHERE id = " <>
+          "(SELECT id FROM txn_jobs FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING id"
+      )
+    end)
+
+    assert Report.lock_findings(sid) == []
+  end
+
+  test "a try lock that was refused is not said to be held", %{a: a, b: b} do
+    test = self()
+
+    holder =
+      on_page(a, fn ->
+        Repo.checkout(fn ->
+          Repo.query!("SELECT pg_advisory_lock(99)")
+          send(test, :held)
+          step(:release)
+          Repo.query!("SELECT pg_advisory_unlock(99)")
+        end)
+      end)
+
+    assert_receive :held, 5_000
+
+    assert [[false]] =
+             run(b, fn -> Repo.query!("SELECT pg_try_advisory_lock(99)").rows end)
+
+    release(holder)
+    assert [%{certain: false, text: text}] = findings(b, :session_advisory)
+    assert text =~ "if it was granted"
+  end
+
+  test "a foreign key deadlock is not said to wait for the statement's lock", %{a: a, b: b} do
+    test = self()
+
+    work = fn parent, other, child ->
+      fn ->
+        try do
+          Repo.transaction(fn ->
+            Repo.query!("SELECT 1 FROM txn_parents WHERE id = $1 FOR UPDATE", [parent])
+            send(test, :locked)
+            step(:go)
+            Repo.query!("INSERT INTO txn_children VALUES ($1, $2)", [child, other])
+          end)
+        rescue
+          Postgrex.Error -> :deadlock
+        end
+      end
+    end
+
+    one = on_page(a, work.(1, 2, 1))
+    two = on_page(b, work.(2, 1, 2))
+    assert_receive :locked, 5_000
+    assert_receive :locked, 5_000
+    send(one.pid, :go)
+    send(two.pid, :go)
+    Task.await_many([one, two], 15_000)
+
+    assert [%{text: text}] = Enum.filter(Report.lock_conflicts(), &(&1.kind == :deadlock))
+    assert text =~ "may be another (foreign key"
+    refute text =~ "waiting for a"
+  end
+
+  test "ROLLBACK TO SAVEPOINT releases what the database released", %{a: sid} do
+    test = self()
+
+    task =
+      on_page(sid, fn ->
+        Repo.transaction(fn ->
+          Bank.lock(2)
+          Repo.query!("SAVEPOINT sp")
+          Bank.lock(1)
+          Repo.query!("ROLLBACK TO SAVEPOINT sp")
+          send(test, :back)
+          step(:release)
+        end)
+      end)
+
+    assert_receive :back, 5_000
+    assert free?(1)
+    refute free?(2)
+    release(task)
+
+    assert released(sid) == [:transaction_end, :rollback_to_savepoint]
+  end
+
+  test "a failure inside Ecto's own savepoint keeps the earlier locks", %{a: sid} do
+    test = self()
+
+    task =
+      on_page(sid, fn ->
+        Repo.transaction(fn ->
+          Bank.lock(1)
+          {:error, _} = Repo.query("SELECT 1/0", [], mode: :savepoint)
+          Repo.query!("SELECT 1")
+          send(test, :back)
+          step(:release)
+        end)
+      end)
+
+    assert_receive :back, 5_000
+    refute free?(1)
+    release(task)
+    assert released(sid) == [:transaction_end]
+  end
+
+  test "a locking subquery under an aggregate says nothing of its rows", %{a: sid} do
+    run(sid, fn ->
+      Repo.transaction(fn ->
+        Repo.query!(
+          "SELECT count(*) FROM (SELECT 1 FROM txn_accounts WHERE id = 404 FOR UPDATE) AS s"
+        )
+
+        Repo.query!("WITH u AS (UPDATE txn_accounts SET balance = 0 WHERE id = 404) SELECT 1")
+      end)
+    end)
+
+    assert [%{locks: locks}] = Report.transactions(sid)
+    assert Enum.map(locks, & &1.result) == [:unknown, :unknown]
+  end
+
+  test "one id in two tenants is two rows, as is another search_path", %{a: a, b: b} do
+    Repo.query!(
+      "CREATE TABLE txn_tenant (tenant_id int, id int, n int, PRIMARY KEY (tenant_id, id))"
+    )
+
+    Repo.query!("INSERT INTO txn_tenant VALUES (1,1,0),(1,2,0),(2,1,0),(2,2,0)")
+
+    for {sid, tenant, ids} <- [{a, 1, [1, 2]}, {b, 2, [2, 1]}] do
+      run(sid, fn ->
+        Repo.transaction(fn ->
+          for id <- ids do
+            Repo.query!("SELECT 1 FROM txn_tenant WHERE tenant_id = $1 AND id = $2 FOR UPDATE", [
+              tenant,
+              id
+            ])
+          end
+        end)
+      end)
+    end
+
+    assert Report.lock_conflicts() == []
+  end
+
+  test "the next in a queue waited for the one ahead", %{a: a, b: b} do
+    c = page("/third")
+    test = self()
+    held = holder(a)
+
+    waiter = fn sid ->
+      on_page(sid, fn ->
+        Repo.transaction(fn ->
+          [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
+          send(test, {:backend, self(), backend})
+          Bank.lock(1)
+          send(test, {:got, self()})
+          step(:release)
+        end)
+      end)
+    end
+
+    second = waiter.(b)
+    assert_receive {:backend, _, second_backend}, 5_000
+    wait_until(fn -> blocked?(second_backend) end, 5_000)
+
+    third = waiter.(c)
+    assert_receive {:backend, _, third_backend}, 5_000
+    wait_until(fn -> blocked?(third_backend) end, 5_000)
+
+    hold(40)
+    release(held)
+    assert_receive {:got, first_in_line}, 5_000
+    assert first_in_line == second.pid
+
+    # The database: the third waits for the second.
+    assert Repo.query!("SELECT pg_blocking_pids($1)", [third_backend]).rows == [
+             [[second_backend]]
+           ]
+
+    hold(40)
+    release(second)
+    assert_receive {:got, _}, 5_000
+    release(third)
+
+    assert [%{seq: ahead}] = Report.transactions(b)
+
+    assert [queued] =
+             Enum.filter(Report.lock_conflicts(), fn finding ->
+               finding.kind == :waited and
+                 hd(finding.transactions) == hd(Report.transactions(c)).seq
+             end)
+
+    assert queued.transactions == [hd(Report.transactions(c)).seq, ahead]
+    assert queued.text =~ "got the lock during the wait"
+    print("queue", "lock_conflicts", %{})
+  end
+
+  test "a transaction open now, its process doing nothing", %{a: sid} do
+    held = holder(sid)
+    hold(150)
+
+    assert [%{outcome: :open, open_for_us: open_for}] = Report.transactions(sid)
+    assert open_for >= 150_000
+    assert [%{certain: true, text: text}] = findings(sid, :held_idle)
+    assert text =~ "so far"
+    print("open", "lock_conflicts", %{})
+
+    release(held)
+    assert [%{open_for_us: nil}] = Report.transactions(sid)
+  end
+
+  test "nothing is said idle while the query runs", %{a: sid} do
+    test = self()
+
+    task =
+      on_page(sid, fn ->
+        Repo.transaction(fn ->
+          [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
+          Bank.lock(1)
+          send(test, {:backend, backend})
+          Repo.query!("SELECT pg_sleep(0.6)")
+        end)
+      end)
+
+    assert_receive {:backend, backend}, 5_000
+
+    wait_until(
+      fn ->
+        Repo.query!("SELECT query FROM pg_stat_activity WHERE pid = $1", [backend]).rows
+        |> hd()
+        |> hd() =~ "pg_sleep"
+      end,
+      5_000
+    )
+
+    hold(150)
+    assert findings(sid, :held_idle) == []
+    Task.await(task, 15_000)
   end
 end

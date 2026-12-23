@@ -211,11 +211,12 @@ defmodule PhoenixDevToolbar.EctoExport do
 
   defp lock_tag(nil), do: nil
 
-  defp lock_tag(%{spec: spec}),
+  defp lock_tag(%{spec: spec} = lock),
     do: %{
       "mode" => Atom.to_string(spec.mode),
       "tables" => spec.tables,
-      "explicit" => spec.explicit
+      "explicit" => spec.explicit,
+      "row" => lock.row
     }
 
   defp location([first | _rest]), do: first

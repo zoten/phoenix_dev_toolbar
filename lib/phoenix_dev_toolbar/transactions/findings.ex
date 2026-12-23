@@ -1,8 +1,10 @@
 defmodule PhoenixDevToolbar.Transactions.Findings do
   @moduledoc false
   # What is wrong or risky in the transactions of `PhoenixDevToolbar.Transactions`
-  # (ADR 20), each as one sentence an agent can quote. An inference from timing or
-  # order is `certain: false` and says "Likely".
+  # (ADR 20), each as a short sentence an agent can quote: what happened and to
+  # which row first, one call site per transaction, advice last. An inference from
+  # timing or order is `certain: false` and says "Likely". `certain: true` is for
+  # what the captured events prove.
 
   alias PhoenixDevToolbar.Locks
   alias PhoenixDevToolbar.Transactions
@@ -14,6 +16,8 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
   @wait_before_us 1_000
   @wait_after_us 5_000
   @wait_overlap_us 1_000
+  # A shorter wait is noise.
+  @wait_us 10_000
   # The distinct resources of one transaction compared for opposite order: the
   # pair search costs at most 120 pairs per transaction, never transactions².
   @resources 16
@@ -21,23 +25,26 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
   # The earlier locks looked at for a common one: a lock can name 50 rows.
   @gates 64
 
+  # Severity: what the database said, what the statements prove, then what
+  # timing and order suggest.
   @kind_order %{
     deadlock: 0,
-    lock_timeout: 1,
-    serialization: 2,
+    lock_timeout: 0,
+    serialization: 0,
+    lock_outside_transaction: 1,
+    session_advisory: 2,
     waited: 3,
-    opposite_order: 4,
-    session_advisory: 5,
-    lock_outside_transaction: 6,
-    held_idle: 7
+    held_idle: 4,
+    opposite_order: 5
   }
 
   # Each finder gives occurrences: %{kind, key, certain, text, seqs, ids, sides,
   # weight}. Occurrences of one `key` make one finding.
 
   @doc """
-  Every finding, most severe first, with the ids of its transactions and its
-  sides.
+  Every finding, most severe first, then by time lost, newest first, with the
+  ids of its transactions and its sides. The opposite order that explains a
+  deadlock comes right after it.
   """
   @spec build([Transactions.transaction()], [map()], MapSet.t(String.t())) :: [map()]
   def build(transactions, loose, incomplete) do
@@ -45,14 +52,35 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
       errors(transactions, loose) ++
         outside(loose) ++
         sessions(transactions, loose, incomplete) ++
-        idle(transactions, incomplete) ++
+        idle(transactions, loose, incomplete) ++
         waits(transactions, loose) ++
         opposite(transactions)
 
     occurrences
     |> Enum.group_by(& &1.key)
     |> Enum.map(fn {_key, same} -> merge(same) end)
-    |> Enum.sort_by(&{Map.fetch!(@kind_order, &1.kind), -&1.count, -Enum.max(&1.seqs)})
+    |> Enum.sort_by(&{Map.fetch!(@kind_order, &1.kind), -&1.weight, -Enum.max(&1.seqs)})
+    |> explained()
+  end
+
+  # An opposite order with a deadlock's victim among its transactions goes next
+  # to that deadlock.
+  defp explained(findings) do
+    deadlocks = Enum.filter(findings, &(&1.kind == :deadlock))
+
+    by_deadlock =
+      findings
+      |> Enum.filter(&(&1.kind == :opposite_order))
+      |> Enum.group_by(fn order ->
+        Enum.find(deadlocks, &(not MapSet.disjoint?(&1.ids, order.ids)))
+      end)
+      |> Map.delete(nil)
+
+    moved = by_deadlock |> Map.values() |> Enum.concat() |> MapSet.new()
+
+    findings
+    |> Enum.reject(&MapSet.member?(moved, &1))
+    |> Enum.flat_map(&[&1 | Map.get(by_deadlock, &1, [])])
   end
 
   # The sentence of the heaviest occurrence (then the newest), with every
@@ -70,7 +98,8 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
       transactions: best.sides |> Enum.flat_map(&side_id/1) |> Enum.uniq(),
       count: count,
       sides: best.sides,
-      ids: ids
+      ids: ids,
+      weight: best.weight
     }
   end
 
@@ -120,39 +149,81 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
       {statement.origin, statement.sql},
       [side],
       [statement.seq],
-      fn count -> error_sentence(kind, statement, lock, side) <> times(count) end
+      fn count -> error_sentence(kind, statement, lock, side, times(count)) end,
+      weight: statement.duration
     )
   end
 
-  defp error_sentence(:deadlock, statement, lock, side) do
-    "The database reported a deadlock (40P01): #{query(statement)} was waiting for " <>
-      "#{wanted(lock)} and was chosen as the victim, so #{victim(side)}. Take the locks in " <>
-      "the same order in every transaction, and retry on this error."
+  defp error_sentence(:deadlock, statement, lock, side, times) do
+    "Deadlock (40P01): #{query(statement)} failed and #{victim(side)}. " <>
+      awaited(statement.error, lock) <>
+      times <> " Take locks in one order everywhere, and retry."
   end
 
-  defp error_sentence(:lock_timeout, statement, %{spec: %{option: :nowait}} = lock, _side) do
-    "A NOWAIT lock failed (55P03): #{query(statement)} asked for #{wanted(lock)} while " <>
-      "another transaction held it."
+  defp error_sentence(:lock_timeout, statement, lock, _side, times) do
+    nowait? = lock != nil and lock.spec.option == :nowait
+
+    what =
+      case nowait? do
+        true -> "NOWAIT failed (55P03)"
+        false -> "Lock not granted (55P03, lock_timeout or NOWAIT)"
+      end
+
+    "#{what}: #{query(statement)} #{refused(statement.error, lock)}." <> times
   end
 
-  defp error_sentence(:lock_timeout, statement, lock, _side) do
-    "A lock was not granted (55P03): #{query(statement)} asked for #{wanted(lock)} and " <>
-      "lock_timeout (or NOWAIT) cancelled it, so another transaction held it."
+  defp error_sentence(:serialization, statement, _lock, side, times) do
+    "Serialization failure (40001): #{query(statement)} failed and #{victim(side)}." <>
+      times <> " Retry the whole transaction."
   end
 
-  defp error_sentence(:serialization, statement, _lock, side) do
-    "The database could not serialize access (40001) on #{query(statement)}: " <>
-      "#{victim(side)}. Retry the whole transaction on this error."
+  # Postgres may have been waiting for a lock the SQL does not show: only the
+  # message can tell which.
+  @waiting_at ~r/while (?:locking|updating|deleting|inserting)[^\n]{0,80}? in relation "([^"\n]{1,64})"/
+  @refused_at ~r/could not obtain lock on (row in )?relation "([^"\n]{1,64})"/
+
+  defp awaited(message, lock) do
+    case Regex.run(@waiting_at, message) do
+      [_, table] ->
+        "It was waiting for a row of #{table}."
+
+      nil ->
+        "#{asked(lock)}the lock it waited for may be another (foreign key, unique index, " <>
+          "trigger)."
+    end
   end
 
-  defp victim({:txn, id, _seq}), do: "transaction ##{id} failed and must roll back"
-  defp victim({:query, _seq}), do: "the statement was cancelled"
+  defp refused(message, lock) do
+    case {Regex.run(@refused_at, message), Regex.run(@waiting_at, message)} do
+      {[_, "", table], _} ->
+        "found table #{table} locked by another transaction"
+
+      {[_, _row, table], _} ->
+        "found a row of #{table} locked by another transaction"
+
+      {nil, [_, table]} ->
+        "waited for a row of #{table} held by another transaction"
+
+      {nil, nil} ->
+        "failed. #{asked(lock)}the lock it found taken may be another (foreign key, unique " <>
+          "index, trigger)"
+    end
+  end
+
+  defp asked(nil), do: "Its SQL names no lock: "
+
+  defp asked(lock),
+    do: "It was running a statement that takes #{describe(lock)}; "
+
+  defp victim({:txn, id, _seq}), do: "transaction ##{id} must roll back"
+  defp victim({:query, _seq}), do: "was cancelled"
 
   ### Locks outside a transaction
 
   # Only a queued statement is surely in no transaction.
   defp outside(loose) do
-    for %{queued?: true, control: nil} = statement <- loose,
+    # A statement that also writes used its lock itself.
+    for %{queued?: true, control: nil, writes?: false} = statement <- loose,
         lock <- statement.locks,
         released_at_once?(lock) do
       occurrence(
@@ -161,9 +232,9 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
         [{:query, statement.seq}],
         [statement.seq],
         fn count ->
-          "#{capital(describe(lock))} (#{query(statement)}) ran outside a transaction, so " <>
-            "the lock was released as soon as the query ended: wrap it and the work that " <>
-            "depends on it in Repo.transaction." <> times(count)
+          "#{capital(describe(lock))} was released at once: #{query(statement)} ran outside " <>
+            "a transaction." <>
+            times(count) <> " Wrap it and the work that depends on it in Repo.transaction."
         end
       )
     end
@@ -196,7 +267,7 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
         lock.result in [:acquired, :unknown],
         later = Map.get(unlocks, {statement.sid, statement.pid, statement.repo}, []),
         not Enum.any?(later, &Transactions.unlocks?(&1, lock)) do
-      certain? = not MapSet.member?(incomplete, statement.sid)
+      complete? = not MapSet.member?(incomplete, statement.sid)
 
       occurrence(
         :session_advisory,
@@ -204,56 +275,116 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
         [side],
         [statement.seq],
         fn count ->
-          "#{capital(describe(lock))} (#{query(statement)}) is not released by commit or " <>
-            "rollback, and no unlock was captured after it: on a pooled connection it can " <>
-            "stay held. Use pg_advisory_xact_lock, or unlock it on the same connection." <>
-            doubt(certain?, "the unlock") <> times(count)
+          never_released(lock, statement) <>
+            doubt(complete?, "the unlock") <>
+            times(count) <> " Use pg_advisory_xact_lock, or unlock on the same connection."
         end,
-        certain: certain?
+        certain: complete? and lock.result == :acquired
       )
     end
+  end
+
+  defp never_released(%{result: :acquired} = lock, statement) do
+    "#{capital(describe(lock))} from #{query(statement)} is not released by commit or " <>
+      "rollback, and no unlock was captured: it can stay held."
+  end
+
+  defp never_released(lock, statement) do
+    "#{capital(query(statement))} asked for #{describe(lock)}: if it was granted, no " <>
+      "unlock was captured, so it can stay held."
   end
 
   ### Locks held while nothing ran
 
-  defp idle(transactions, incomplete) do
-    for txn <- transactions,
-        first = Enum.find(txn.locks, &(&1.result == :acquired)),
-        first != nil,
-        gap = idle_gap(txn.gaps, first.seq),
-        gap != nil,
-        held = Enum.filter(txn.locks, &held_during?(&1, gap)),
-        held != [] do
-      certain? = not MapSet.member?(incomplete, txn.sid)
+  defp idle(transactions, loose, incomplete) do
+    candidates =
+      for txn <- transactions,
+          first = Enum.find(txn.locks, &(&1.result == :acquired)),
+          first != nil,
+          gaps = long_gaps(txn, first.seq),
+          gaps != [],
+          do: {txn, first, gaps}
 
-      occurrence(
-        :held_idle,
-        {first.origin, tables(held)},
-        [{:txn, txn.seq, gap.after_seq}],
-        [gap.after_seq],
-        fn count ->
-          "Locks (#{lock_list(held)}) were held for #{ms(gap.us)} with no SQL running, after " <>
-            "query ##{gap.after_seq} in #{transaction(txn.seq, txn)}: move slow " <>
-            "work (HTTP calls, sleeps, heavy computation) outside the transaction." <>
-            doubt(certain?, "queries of the silence") <> times(count)
-        end,
-        certain: certain?,
-        weight: gap.us
-      )
-    end
+    elsewhere = elsewhere(candidates, transactions, loose)
+
+    Enum.flat_map(candidates, fn {txn, first, gaps} ->
+      others = Map.get(elsewhere, {txn.sid, txn.pid}, [])
+      others = Enum.reject(others, &(&1.repo == txn.repo))
+
+      with %{} = gap <- idle_gap(gaps, others),
+           [_ | _] = held <- Enum.filter(txn.locks, &held_during?(&1, gap)) do
+        [held_idle(txn, first, gap, held, not MapSet.member?(incomplete, txn.sid))]
+      else
+        _busy -> []
+      end
+    end)
   end
 
-  # Taken before the silence and not unlocked before it.
-  defp held_during?(%{result: :acquired, seq: seq, held_us: held, at: at}, gap),
-    do: seq <= gap.after_seq and (held == nil or at + held > gap.at)
+  defp long_gaps(%{gaps: gaps, so_far: so_far}, locked_seq) do
+    Enum.filter(
+      gaps ++ List.wrap(so_far),
+      &(&1.after_seq >= locked_seq and &1.us >= @idle_us)
+    )
+  end
+
+  # The statements of the same processes, on any repo: they are not silence.
+  defp elsewhere([], _transactions, _loose), do: %{}
+
+  defp elsewhere(_candidates, transactions, loose) do
+    transactions
+    |> Enum.flat_map(& &1.statements)
+    |> Enum.concat(loose)
+    |> Enum.group_by(&{&1.sid, &1.pid})
+  end
+
+  # The longest silence left once the other repos' queries are taken out.
+  defp idle_gap(gaps, others) do
+    gaps
+    |> Enum.map(fn gap -> %{gap | us: gap.us - busy_us(gap, others)} end)
+    |> Enum.filter(&(&1.us >= @idle_us))
+    |> Enum.max_by(& &1.us, fn -> nil end)
+  end
+
+  defp busy_us(gap, others) do
+    until = gap.at + gap.us
+
+    Enum.reduce(others, 0, fn %{at: at, duration: duration}, sum ->
+      sum + max(min(at, until) - max(at - duration, gap.at), 0)
+    end)
+  end
+
+  defp held_idle(txn, first, gap, held, complete?) do
+    proven? = Enum.all?(held, & &1.held_certain)
+    so_far? = Map.get(gap, :so_far, false)
+
+    occurrence(
+      :held_idle,
+      {first.origin, tables(held)},
+      [{:txn, txn.seq, gap.after_seq}],
+      [gap.after_seq],
+      fn count ->
+        "Locks held #{ms(gap.us)}#{if so_far?, do: " so far"} with no SQL running: " <>
+          "#{lock_list(held)}, after query ##{gap.after_seq}#{at(first.origin)} in " <>
+          "transaction ##{txn.seq}#{if so_far?, do: ", still open"}." <>
+          doubt(complete?, "queries of the silence") <>
+          unproven(proven?) <>
+          times(count) <> " Move slow work outside the transaction."
+      end,
+      certain: complete? and proven?,
+      weight: gap.us
+    )
+  end
+
+  # Taken before the silence and not released before it.
+  defp held_during?(%{result: :acquired, seq: seq} = lock, gap),
+    do: seq <= gap.after_seq and (lock.until == nil or lock.until > gap.at)
 
   defp held_during?(_lock, _gap), do: false
 
-  defp idle_gap(gaps, locked_seq) do
-    gaps
-    |> Enum.filter(&(&1.after_seq >= locked_seq and &1.us >= @idle_us))
-    |> Enum.max_by(& &1.us, fn -> nil end)
-  end
+  defp unproven(true), do: ""
+
+  defp unproven(false),
+    do: " Likely only: an error that may not have reached the database could have ended them."
 
   defp doubt(true, _missing), do: ""
 
@@ -277,33 +408,36 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
     end
   end
 
+  # By when each lock was released: at the transaction's end, or before it.
   defp holders(transactions, table_waiter?) do
-    for %{outcome: outcome, pid: pid} = txn <- transactions,
-        outcome in [:commit, :rollback],
+    for %{pid: pid} = txn <- transactions,
         pid != nil,
         lock <- txn.locks,
         lock.result == :acquired,
+        lock.until != nil,
         lock.spec.scope != :advisory_session,
         resource <- holder_keys(lock, txn.repo, table_waiter?),
         reduce: %{} do
       acc ->
         tree = Map.get_lazy(acc, resource, &:gb_trees.empty/0)
-        entry = {txn.ended, txn.seq, lock.order}
+        entry = {lock.until, txn.seq, lock.order}
         Map.put(acc, resource, :gb_trees.enter(entry, {txn, lock}, tree))
     end
   end
 
   # A LOCK TABLE waiter also meets the row locks of the table.
   defp holder_keys(%{spec: %{scope: :row, tables: tables}} = lock, repo, true),
-    do: exact_resources(lock, repo) ++ Enum.map(tables, &{:any, repo, &1})
+    do: exact_resources(lock, repo) ++ Enum.map(tables, &{:any, {repo, lock.path}, &1})
 
   defp holder_keys(lock, repo, _table_waiter?), do: exact_resources(lock, repo)
 
   defp waiter_keys(%{spec: %{scope: :row, tables: tables}} = lock, repo),
-    do: exact_resources(lock, repo) ++ Enum.map(tables, &{:whole, repo, &1})
+    do: exact_resources(lock, repo) ++ Enum.map(tables, &{:whole, {repo, lock.path}, &1})
 
-  defp waiter_keys(%{spec: %{scope: :table, tables: tables}}, repo),
-    do: Enum.flat_map(tables, &[{:whole, repo, &1}, {:any, repo, &1}])
+  defp waiter_keys(%{spec: %{scope: :table, tables: tables}} = lock, repo) do
+    scope = {repo, lock.path}
+    Enum.flat_map(tables, &[{:whole, scope, &1}, {:any, scope, &1}])
+  end
 
   defp waiter_keys(lock, repo), do: exact_resources(lock, repo)
 
@@ -323,7 +457,7 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
     for {statement, side} <- inside ++ outside,
         lock <- statement.locks,
         lock.spec.option == nil,
-        lock.result in [:acquired, :none],
+        lock.result in [:acquired, :none, :unknown],
         do: {statement, side, lock}
   end
 
@@ -345,7 +479,7 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
 
       _some ->
         {txn, held} =
-          Enum.min_by(candidates, fn {txn, _lock} -> abs(statement.at - txn.ended) end)
+          Enum.min_by(candidates, fn {_txn, held} -> abs(statement.at - held.until) end)
 
         [wait(statement, side, lock, txn, held)]
     end
@@ -361,29 +495,56 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
 
   defp take_near(_past, _last), do: []
 
+  # The holder may have got the lock during the wait, the next in a queue: what
+  # was waited for it counts from then.
   defp held_up?({txn, held}, statement, lock) do
-    txn.pid != statement.pid and held.at <= statement.started and
-      txn.ended - statement.started >= @wait_overlap_us and
-      Locks.conflict?(held.spec, lock.spec)
+    txn.pid != statement.pid and statement.at - statement.started >= @wait_us and
+      held.at <= statement.at and
+      held.until - max(statement.started, held.at) >= @wait_overlap_us and
+      Locks.conflict?(held.spec, lock.spec) and not other_rows?(held, lock)
   end
 
   defp wait(statement, side, lock, txn, held) do
-    waited_us = txn.ended - statement.started
+    waited_us = statement.at - statement.started
 
     occurrence(
       :waited,
       {statement.origin, held.origin, tables([lock, held])},
       [side, {:txn, txn.seq, held.seq}],
       [statement.seq, held.seq],
-      fn count ->
-        "Likely waited #{ms(waited_us)}: #{query(statement)} asked for #{wanted(lock)} and " <>
-          "ended just as #{transaction(txn.seq, held)} ended, which had held " <>
-          "#{describe(held)} since query ##{held.seq}." <>
-          times(count)
-      end,
+      fn count -> waited_sentence(statement, lock, txn, held, waited_us) <> times(count) end,
       certain: false,
       weight: waited_us
     )
+  end
+
+  defp waited_sentence(statement, lock, txn, held, waited_us) do
+    head = "Likely waited #{ms(waited_us)} for #{target(lock)}"
+    waiter = "#{query(statement)} #{got(lock)}"
+
+    case held.at > statement.started do
+      false ->
+        "#{head}: #{waiter} just as #{transaction(txn.seq, held)} #{let_go(held)}, which " <>
+          "had held #{as_held(held, lock)} since query ##{held.seq}."
+
+      true ->
+        "#{head}, #{ms(held.until - held.at)} of it behind #{transaction(txn.seq, held)}, " <>
+          "which got the lock during the wait: #{waiter} just as that one #{let_go(held)}."
+    end
+  end
+
+  defp got(%{result: :acquired, spec: spec}), do: "got its #{lock_name(spec)}"
+  defp got(_lock), do: "finished"
+
+  defp let_go(%{released_by: :transaction_end}), do: "ended"
+  defp let_go(%{released_by: :error}), do: "failed"
+  defp let_go(_rolled_back), do: "rolled back to a savepoint"
+
+  defp as_held(held, lock) do
+    case held.spec.mode == lock.spec.mode and target(held) == target(lock) do
+      true -> "it"
+      false -> describe(held)
+    end
   end
 
   ### Opposite order
@@ -424,7 +585,8 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
 
   # [{resource, lock}], the first lock of each, in order.
   defp resources(%{locks: locks, repo: repo}, level) do
-    locks = Enum.reject(locks, &(&1.result in [:none, :unknown]))
+    # A failed lock is one asked for: it can be the second of an order.
+    locks = Enum.filter(locks, &(&1.result == :failed or maybe_held?(&1)))
 
     locks
     |> Enum.flat_map(level_reader(level, locks, repo))
@@ -432,47 +594,68 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
     |> Enum.take(@resources)
   end
 
+  # Surely taken, or a row count that says nothing of it.
+  defp maybe_held?(%{result: :acquired}), do: true
+  defp maybe_held?(%{result: :unknown, spec: %{option: option}}), do: option != :try
+  defp maybe_held?(_lock), do: false
+
   defp level_reader(:exact, _locks, repo),
     do: fn lock -> Enum.map(exact_resources(lock, repo), &{&1, lock}) end
 
   # A table resource stands for every row the transaction locked in it.
   defp level_reader(:table, locks, repo) do
-    ids = table_ids(locks)
+    facts = table_facts(locks)
 
     fn lock ->
       Enum.map(table_resources(lock, repo), fn resource ->
-        {resource, Map.put(lock, :table_ids, Map.get(ids, resource_table(resource)))}
+        {resource, Map.put(lock, :facts, Map.get(facts, resource_table(resource)))}
       end)
     end
   end
 
-  # Per table, the ids of all its row locks, or nil when one lock's are unknown.
-  defp table_ids(locks) do
+  # Per table, what all its row locks say of their rows: the ids (nil when one
+  # lock's are unknown) and the other columns every one of them compares.
+  defp table_facts(locks) do
     for %{spec: %{scope: scope, tables: tables}} = lock <- locks,
         scope in [:row, :table],
         table <- tables,
         reduce: %{} do
-      acc -> Map.update(acc, table, ids_of(lock), &union(&1, ids_of(lock)))
+      acc -> Map.update(acc, table, facts(lock), &join_facts(&1, facts(lock)))
     end
   end
 
-  defp ids_of(%{spec: %{scope: :row, option: option}, ids: ids})
-       when is_list(ids) and option != :skip_locked,
-       do: MapSet.new(ids)
+  defp facts(%{spec: %{scope: :row, option: option}} = lock) when option != :skip_locked,
+    do: %{ids: lock.ids && MapSet.new(lock.ids), others: lock.others}
 
-  defp ids_of(_lock), do: nil
+  defp facts(_lock), do: %{ids: nil, others: %{}}
 
-  defp union(nil, _ids), do: nil
-  defp union(_ids, nil), do: nil
-  defp union(ids, more), do: MapSet.union(ids, more)
+  defp join_facts(one, other) do
+    %{
+      ids: one.ids && other.ids && MapSet.union(one.ids, other.ids),
+      others: Map.intersect(one.others, other.others, fn _, a, b -> MapSet.union(a, b) end)
+    }
+  end
 
-  # Known ids with none in common: surely different rows.
-  defp apart?(%{table_ids: %MapSet{} = one}, %{table_ids: %MapSet{} = other}),
-    do: MapSet.disjoint?(one, other)
+  # Surely different rows: no id in common, or another column compared with
+  # none in common.
+  defp apart?(%{facts: %{} = one}, %{facts: %{} = other}),
+    do: disjoint_ids?(one.ids, other.ids) or other_rows?(one, other)
 
-  defp apart?(_lock, _other), do: false
+  defp apart?(one, other), do: other_rows?(one, other)
 
-  # The exact resources a transaction got hold of, with their order: what can
+  defp disjoint_ids?(%MapSet{} = one, %MapSet{} = other), do: MapSet.disjoint?(one, other)
+  defp disjoint_ids?(_one, _other), do: false
+
+  defp other_rows?(%{others: one}, %{others: other}) do
+    Enum.any?(one, fn {column, values} ->
+      case other do
+        %{^column => more} -> MapSet.disjoint?(values, more)
+        _not_compared -> false
+      end
+    end)
+  end
+
+  # The exact resources a transaction surely got, with their order: what can
   # serialise two transactions.
   defp exact_held(%{locks: locks, repo: repo}) do
     held =
@@ -481,28 +664,37 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
           resource <- exact_resources(lock, repo),
           do: {resource, lock}
 
-    held |> Enum.uniq_by(fn {resource, lock} -> {resource, lock.spec} end) |> Enum.take(@gates)
+    held
+    |> Enum.uniq_by(fn {resource, lock} -> {resource, lock.spec, lock.others} end)
+    |> Enum.take(@gates)
   end
 
   defp file(pairs, _txn, [], _exact), do: pairs
 
-  defp file(pairs, txn, [{first, %{result: :acquired} = a} | rest], exact) do
+  defp file(pairs, txn, [{first, a} | rest], exact) do
     gates = for {resource, lock} <- exact, lock.order < a.order, do: {resource, lock}
+    seconds = if maybe_held?(a), do: rest, else: []
 
-    rest
+    seconds
     |> Enum.reduce(pairs, &pair(&1, &2, txn, {first, a}, gates))
     |> file(txn, rest, exact)
   end
 
-  defp file(pairs, txn, [_failed | rest], exact), do: file(pairs, txn, rest, exact)
-
   # The second lock must be one that waits.
   defp pair({second, b}, pairs, txn, {first, a}, gates) do
-    case b.spec.option == nil and b.order > a.order and distinct?(first, second) do
+    # A first lock released before the second is asked for orders nothing.
+    case b.spec.option == nil and b.order > a.order and held_at?(a, b) and
+           distinct?(first, second) do
       true -> add_variant(pairs, {first, second}, txn, a, b, gates)
       false -> pairs
     end
   end
+
+  defp held_at?(%{released_by: released, until: until}, %{at: at})
+       when released in [:error, :rollback_to_savepoint],
+       do: until >= at
+
+  defp held_at?(_first, _second), do: true
 
   # Two table wide resources must be two tables. One id, or two statements on
   # one table with the same params, is likely one row: no order to invert.
@@ -516,8 +708,8 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
   defp add_variant(pairs, key, txn, a, b, gates) do
     signature =
       {a.spec.mode, a.spec.write, a.spec.option, b.spec.mode, b.spec.write, a.origin, b.origin,
-       Enum.map(gates, fn {resource, lock} -> {resource, lock.spec.mode} end),
-       Map.get(a, :table_ids), Map.get(b, :table_ids)}
+       Enum.map(gates, fn {resource, lock} -> {resource, lock.spec.mode, lock.others} end),
+       {a.others, Map.get(a, :facts)}, {b.others, Map.get(b, :facts)}}
 
     entry = {txn.seq, txn.pid, a, b}
 
@@ -552,7 +744,8 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
   defp gated?(gates, others) do
     Enum.any?(gates, fn {resource, lock} ->
       Enum.any?(others, fn {other, held} ->
-        resource == other and Locks.conflict?(lock.spec, held.spec)
+        resource == other and Locks.conflict?(lock.spec, held.spec) and
+          not other_rows?(lock, held)
       end)
     end)
   end
@@ -592,14 +785,16 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
       ids: ids,
       weight: 0,
       text: fn count ->
-        "Likely deadlock risk#{level_note(level)}: #{transaction(id1, a1)} takes " <>
-          "#{describe(a1)} then #{describe(b1)}, while #{transaction(id2, b2)} " <>
-          "takes #{describe(b2)} then #{describe(a2)} (queries ##{a1.seq}, ##{b1.seq} and " <>
-          "##{b2.seq}, ##{a2.seq}; #{count} transactions follow one of the two orders). " <>
-          "Take both locks in the same order in both."
+        "Likely deadlock risk#{level_note(level)}: #{transaction(id1, a1)} locks " <>
+          "#{target(a1)} then #{target(b1)}, #{transaction(id2, b2)} the other way round " <>
+          "(queries ##{a1.seq}, ##{b1.seq} and ##{b2.seq}, ##{a2.seq})." <>
+          followed(count) <> " Take both locks in one order."
       end
     }
   end
+
+  defp followed(count) when count <= 2, do: ""
+  defp followed(count), do: " #{count} transactions follow one of the two orders."
 
   defp level_note(:exact), do: ""
   defp level_note(:table), do: " (tables only: may touch different rows)"
@@ -608,6 +803,27 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
   defp resource_table(resource), do: elem(resource, 2)
 
   ## Words
+
+  # The rows a lock is on: `accounts id = 1`, `advisory key 7`.
+  defp target(%{spec: %{scope: scope}} = lock)
+       when scope in [:advisory_xact, :advisory_session] do
+    case lock.spec.key do
+      nil -> "an advisory lock"
+      {text, false} -> "advisory key #{clip(text)}"
+      {text, true} -> "advisory key #{clip(text)}#{params_text(lock.rows)}"
+    end
+  end
+
+  defp target(%{spec: %{scope: :table}} = lock), do: "table #{table_text(lock.spec.tables)}"
+  defp target(lock), do: table_text(lock.spec.tables) <> which(lock)
+
+  # The kind of lock alone: `FOR UPDATE lock`, `write lock (UPDATE)`.
+  defp lock_name(%{scope: scope} = spec) when scope in [:advisory_xact, :advisory_session],
+    do: "#{spec.mode} advisory lock"
+
+  defp lock_name(%{scope: :table} = spec), do: "#{words(spec.mode)} table lock"
+  defp lock_name(%{mode: :write} = spec), do: "write lock (#{verb(spec.write)})"
+  defp lock_name(spec), do: "#{words(spec.mode)} lock"
 
   # A lock in words: `FOR UPDATE on accounts`, `write lock on users`.
   defp describe(%{spec: spec} = lock), do: describe_spec(spec, lock)
@@ -652,9 +868,6 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
   defp clip(text) when byte_size(text) <= 60, do: text
   defp clip(text), do: PhoenixDevToolbar.Truncate.prefix(text, 60) <> "…"
 
-  defp wanted(nil), do: "a lock"
-  defp wanted(lock), do: describe(lock)
-
   defp lock_list(locks) do
     {shown, rest} = Enum.split(locks, 3)
     list = Enum.map_join(shown, ", ", &describe/1)
@@ -665,13 +878,20 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
     end
   end
 
-  # A query or a transaction by its number, with the Repo call site when known.
+  # A query or a transaction by its number, with its call site as `file:line`.
   defp query(%{seq: seq, origin: origin}), do: "query ##{seq}#{at(origin)}"
 
   defp transaction(id, %{origin: origin}), do: "transaction ##{id}#{at(origin)}"
 
+  # A frame reads `(app 1.0.0) lib/shop/bank.ex:27: Shop.Bank.move/4`.
   defp at(nil), do: ""
-  defp at(origin), do: " at " <> origin
+
+  defp at(origin) do
+    case Regex.run(~r/\A(?:\([^)]*\) )?(.+?:\d+)(?::|\z)/, origin) do
+      [_, location] -> " (#{location})"
+      nil -> ""
+    end
+  end
 
   defp capital(<<first::binary-size(1), rest::binary>>), do: String.upcase(first) <> rest
 
@@ -687,16 +907,20 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
   # `:whole` table), or table wide (`:table`).
   # A row lock known by id is that row, whatever the statement. SKIP LOCKED
   # takes different rows by design.
-  defp exact_resources(%{spec: %{scope: :row, tables: tables, option: option}, ids: ids}, repo)
+  # A table is named within the `search_path` its statement ran under.
+  defp exact_resources(
+         %{spec: %{scope: :row, tables: tables, option: option}, ids: ids} = lock,
+         repo
+       )
        when is_list(ids) and option != :skip_locked,
-       do: for(table <- tables, id <- ids, do: {:row, repo, table, {:id, id}})
+       do: for(table <- tables, id <- ids, do: {:row, {repo, lock.path}, table, {:id, id}})
 
-  defp exact_resources(%{spec: %{scope: :row, tables: tables}, row_key: key}, repo)
+  defp exact_resources(%{spec: %{scope: :row, tables: tables}, row_key: key} = lock, repo)
        when key != nil,
-       do: for(table <- tables, do: {:row, repo, table, key})
+       do: for(table <- tables, do: {:row, {repo, lock.path}, table, key})
 
-  defp exact_resources(%{spec: %{scope: :table, tables: tables}}, repo),
-    do: for(table <- tables, do: {:whole, repo, table})
+  defp exact_resources(%{spec: %{scope: :table, tables: tables}} = lock, repo),
+    do: for(table <- tables, do: {:whole, {repo, lock.path}, table})
 
   defp exact_resources(%{spec: %{key: {text, params?}}, identity: identity}, repo) do
     case {params?, identity} do
@@ -708,9 +932,9 @@ defmodule PhoenixDevToolbar.Transactions.Findings do
 
   defp exact_resources(_lock, _repo), do: []
 
-  defp table_resources(%{spec: %{scope: scope, tables: tables}}, repo)
+  defp table_resources(%{spec: %{scope: scope, tables: tables}} = lock, repo)
        when scope in [:row, :table],
-       do: for(table <- tables, do: {:table, repo, table})
+       do: for(table <- tables, do: {:table, {repo, lock.path}, table})
 
   defp table_resources(lock, repo), do: exact_resources(lock, repo)
 end
