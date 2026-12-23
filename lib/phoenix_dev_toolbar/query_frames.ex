@@ -46,7 +46,7 @@ defmodule PhoenixDevToolbar.QueryFrames do
   @doc """
   `:begin`, `:commit` or `:rollback` when the query is that statement and
   nothing else (any case, a trailing `;` allowed), nil otherwise: savepoints
-  included. Nil too for a `Phoenix.Ecto.CheckRepoStatus` one, which is
+  and statements with a comment included. Nil too for a `Phoenix.Ecto.CheckRepoStatus` one, which is
   `noise/1`: a query is never both.
   """
   @spec transaction(map()) :: transaction() | nil
@@ -94,7 +94,7 @@ defmodule PhoenixDevToolbar.QueryFrames do
       ~r/\A\s*
          (begin(\s+(deferred|immediate|exclusive))?(\s+(transaction|work))?
           |start\s+transaction)
-         (\s+(isolation\s+level\s+(serializable|repeatable\s+read|read\s+(un)?committed)
+         (\s*,?\s+(isolation\s+level\s+(serializable|repeatable\s+read|read\s+(un)?committed)
               |read\s+(only|write)))*
          \s*(;\s*)?\z/ix,
       sql

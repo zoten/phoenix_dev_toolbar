@@ -33,7 +33,7 @@ defmodule PhoenixDevToolbar.Plug do
   ## Capture without the bar
 
   `config :phoenix_dev_toolbar, inject: false` (any other value injects) leaves
-  every response as the app sent it, for screenshots and browser tests, while
+  every response body as the app sent it, for screenshots and browser tests, while
   pages are still tracked and the panel and MCP still answer. Without the script
   in the page there is no client side `phx:` event log and no element inspector,
   and the page's sid is not in its HTML: `list_pages` returns it.
@@ -66,7 +66,7 @@ defmodule PhoenixDevToolbar.Plug do
   | `#pdt-panel` | `data-pdt-root` (root sid), `data-pdt-sids` (comma separated) |
   | tab section | `data-pdt-tab` (plugin id); hidden tabs are in the DOM too |
   | every event row | `data-pdt-row`, `data-pdt-sid`, `data-pdt-seq`, `data-pdt-duration-us` |
-  | `query` row | `data-pdt-source`, `data-pdt-error`, `data-pdt-n-plus-one`, `data-pdt-transaction` (`begin`, `commit` or `rollback`) |
+  | `query` row | `data-pdt-source`, `data-pdt-error`, `data-pdt-n-plus-one`, `data-pdt-transaction` (`begin`, `commit` or `rollback`), `data-pdt-noise` (why it is framework noise); the query count leaves out rows with either of these two |
   | `n-plus-one` row | `data-pdt-count`, `data-pdt-callbacks` |
   | `callback` row | `data-pdt-callback`, `data-pdt-event`, `data-pdt-error` |
   | `render` row | `data-pdt-error` |

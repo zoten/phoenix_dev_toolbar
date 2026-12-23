@@ -21,6 +21,7 @@ defmodule PhoenixDevToolbar.EctoExport do
   alias PhoenixDevToolbar.Explain
   alias PhoenixDevToolbar.NPlusOne
   alias PhoenixDevToolbar.Plugins
+  alias PhoenixDevToolbar.QueryFrames
   alias PhoenixDevToolbar.Store
 
   @max_explains 50
@@ -181,6 +182,9 @@ defmodule PhoenixDevToolbar.EctoExport do
     }
   end
 
+  defp transaction(nil), do: nil
+  defp transaction(kind), do: Atom.to_string(kind)
+
   defp full(%Event{data: data} = event, root, flagged, plans) do
     %{
       "at" => event.at |> DateTime.from_unix!(:microsecond) |> DateTime.to_iso8601(),
@@ -192,6 +196,8 @@ defmodule PhoenixDevToolbar.EctoExport do
       "times" => Map.new(data[:times] || %{}, fn {key, us} -> {Atom.to_string(key), us} end),
       "caller" => data[:caller?] == true,
       "n_plus_one" => MapSet.member?(flagged, event.seq),
+      "noise" => QueryFrames.noise(data),
+      "transaction" => transaction(QueryFrames.transaction(data)),
       "stacktrace" => data[:stacktrace] || [],
       "explain" => explain(event, plans)
     }

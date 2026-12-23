@@ -29,7 +29,7 @@ interfere with the host's LiveSocket, DOM patching or CSP.
   then drops the connection process from the `$callers` index while keeping its mark
   for the `router_dispatch :stop` event. Any failure (error, throw or exit) is logged and leaves the response untouched.
 - **Capture without the bar**: `config :phoenix_dev_toolbar, inject: false` leaves every
-  response as the app sent it (body, `etag`, `content-length`), for screenshots and browser
+  response body as the app sent it (`etag` and `content-length` too), for screenshots and browser
   tests. Only exactly `false` turns it off: any other value injects, a non boolean with one
   boot warning. It is app wide: there is no per request switch. Everything else is unchanged:
   tracking, the `:response` event (`injected?: false`), the panel, the assets and MCP, and a

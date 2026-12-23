@@ -516,7 +516,7 @@ defmodule PhoenixDevToolbar.ReportTest do
                summary.queries
 
       assert Enum.map(slowest, & &1.duration_us) == [100, 100]
-      assert transactions == %{count: 4, total_us: 1050}
+      assert transactions == %{count: 4, failed: 0, total_us: 1050}
 
       assert %{queries: 1, query_us: 100} =
                root.sid |> Report.callbacks() |> Enum.find(&(&1.callback == :handle_event))
@@ -547,11 +547,11 @@ defmodule PhoenixDevToolbar.ReportTest do
       control(s, "rollback", result: {:error, "connection lost"})
 
       summary = Report.summary(s.sid)
-      assert %{count: 1, failed: 0} = summary.queries
+      assert %{count: 1, failed: 0, transactions: %{count: 2, failed: 1}} = summary.queries
       assert [%{source: :ecto, message: "connection lost"}] = summary.errors
 
       assert Report.markdown(s.sid) =~
-               "1 query, 0.1 ms. Plus 2 transaction statements (begin, commit, rollback) not counted."
+               "1 query, 0.1 ms. Plus 2 transaction statements (begin, commit, rollback) not counted, 1 failed."
     end
 
     test "are counted apart in the badge, a failed one still marking it" do

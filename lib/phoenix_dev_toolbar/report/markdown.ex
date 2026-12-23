@@ -72,11 +72,14 @@ defmodule PhoenixDevToolbar.Report.Markdown do
 
   defp noise(_queries), do: ""
 
-  defp transactions(%{transactions: %{count: n}}) when n > 0,
+  defp transactions(%{transactions: %{count: n, failed: failed}}) when n > 0,
     do:
-      " Plus #{count(n, "transaction statement", "transaction statements")} (begin, commit, rollback) not counted."
+      " Plus #{count(n, "transaction statement", "transaction statements")} (begin, commit, rollback) not counted#{transactions_failed(failed)}."
 
   defp transactions(_queries), do: ""
+
+  defp transactions_failed(0), do: ""
+  defp transactions_failed(n), do: ", #{n} failed"
 
   defp count(1, singular, _plural), do: "1 #{singular}"
   defp count(n, _singular, plural), do: "#{n} #{plural}"

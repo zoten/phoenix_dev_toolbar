@@ -77,9 +77,9 @@ Store, built for IEx and agents:
   without noise and adds `noise: %{count, total_us}`, so `compare/3` deltas ignore
   it too. Each row also carries `transaction` (`:begin`, `:commit`, `:rollback` or nil,
   ADR 08): `queries/2` keeps those rows, while `summary.queries` (counted apart in
-  `transactions: %{count, total_us}`), `callbacks`' `queries` and `query_us`,
+  `transactions: %{count, failed, total_us}`), `callbacks`' `queries` and `query_us`,
   `heaviest`, `unattributed`, the inferred callbacks and `query_groups` leave them out;
-  a failed one is still in `errors`. `markdown/2` adds one "framework queries not
+  a failed one is in `errors` and in `transactions.failed`, not in `queries.failed`. `markdown/2` adds one "framework queries not
   counted" sentence, one for transaction statements, and
   `Callback` and `Caller` columns to the slowest queries (the caller only where it
   differs from the origin).

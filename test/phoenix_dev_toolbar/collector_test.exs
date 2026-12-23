@@ -34,10 +34,26 @@ defmodule PhoenixDevToolbar.CollectorTest do
 
   defp emit(metadata), do: :telemetry.execute(@event, %{}, metadata)
 
+  defmodule UmbrellaProject do
+    def project, do: [apps_path: "apps", version: "0.0.1", deps: []]
+  end
+
   describe "project_root/0" do
     test "is the Mix project's directory" do
       attach_plugins()
       assert Collector.project_root() == File.cwd!()
+    end
+
+    test "is the umbrella's directory in an umbrella" do
+      root = Path.join(System.tmp_dir!(), "pdt_umbrella_#{System.unique_integer([:positive])}")
+      Mix.Project.push(UmbrellaProject, Path.join(root, "mix.exs"))
+
+      try do
+        attach_plugins()
+        assert Collector.project_root() == Path.expand(root)
+      after
+        Mix.Project.pop()
+      end
     end
 
     test "is nil without a Mix project" do

@@ -440,7 +440,8 @@ defmodule PhoenixDevToolbar.Report do
   `dropped` and `trimmed` add up the events lost to the caps.
   `queries` leaves out framework noise (see `t:query/0`), counted apart in
   `queries.noise`, and transaction statements, counted apart in
-  `queries.transactions` (see `t:query/0`). `callbacks` counts real callbacks only. `unattributed` counts the queries of
+  `queries.transactions` (see `t:query/0`), whose `failed` is not in
+  `queries.failed`: a failed `commit` means the write was lost. `callbacks` counts real callbacks only. `unattributed` counts the queries of
   LiveView sessions that no callback or render owns (usually `handle_info` or
   PubSub reloads), with its top #{@unattributed_origins} `origins` by time.
   `callbacks.heaviest` is the real callback with the most counted (noise free)
@@ -458,7 +459,11 @@ defmodule PhoenixDevToolbar.Report do
             total_us: non_neg_integer(),
             slowest: [query_brief() | query()],
             noise: tally(),
-            transactions: tally()
+            transactions: %{
+              count: non_neg_integer(),
+              failed: non_neg_integer(),
+              total_us: non_neg_integer()
+            }
           },
           n_plus_one: [n_plus_one()],
           unattributed: %{
@@ -608,11 +613,15 @@ defmodule PhoenixDevToolbar.Report do
           request: request_of(events),
           queries: %{
             count: length(queries),
-            failed: Enum.count(queries, &(&1.error != nil)),
+            failed: failed(queries),
             total_us: total(queries),
             slowest: queries |> slowest() |> Enum.map(&brief.(&1, @query_brief)),
             noise: %{count: length(noise), total_us: total(noise)},
-            transactions: %{count: length(control), total_us: total(control)}
+            transactions: %{
+              count: length(control),
+              failed: failed(control),
+              total_us: total(control)
+            }
           },
           n_plus_one: n_plus_one_of(events, places, threshold(opts)),
           unattributed: unattributed(orphans, owners),
@@ -1083,6 +1092,8 @@ defmodule PhoenixDevToolbar.Report do
   defp dead_render?(%{sessions: sessions}, sid, place) do
     match?(%{^sid => {:request, _view}}, sessions) and place.callback != :request
   end
+
+  defp failed(queries), do: Enum.count(queries, &(&1.error != nil))
 
   # {transaction statements, the rest}: control statements are not queries.
   defp transactions(queries), do: Enum.split_with(queries, &(&1.transaction != nil))

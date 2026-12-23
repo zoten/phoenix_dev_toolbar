@@ -129,6 +129,7 @@ defmodule PhoenixDevToolbar.QueryFramesTest do
               "BEGIN WORK",
               "START TRANSACTION",
               "BEGIN ISOLATION LEVEL SERIALIZABLE",
+              "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY",
               "START TRANSACTION READ ONLY"
             ],
             commit: ["commit", "COMMIT;", "COMMIT TRANSACTION", "commit work\n"],

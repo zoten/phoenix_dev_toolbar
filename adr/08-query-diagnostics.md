@@ -72,8 +72,11 @@ trailing `;`, and the longer forms such as `BEGIN IMMEDIATE` or `START TRANSACTI
 adapter or the host may run), nil otherwise, savepoints included, so a query that only
 contains the word is a query. Such a statement is not a query: the N+1 detector ignores
 it, and it is left out of the badge's count and time and of `Report`'s counts (ADR 13).
-The rows stay (queries, export, the tab, dimmed with a `transaction` tag), and a failed
-one is still a failure. It is never `framework` noise: only a `CheckRepoStatus` frame
+The rows stay (queries, the export, whose full format carries `transaction` and `noise`, and
+the tab, dimmed with a `transaction` tag), and a failed
+one is still a failure: it marks the badge and counts in `queries.transactions.failed`.
+A hand-written statement with a comment around it is not recognised and counts as a query
+(`Repo.transaction` is not affected). It is never `framework` noise: only a `CheckRepoStatus` frame
 makes it noise, and then it is noise and not `transaction`, so it is counted once.
 
 **EXPLAIN** (`PhoenixDevToolbar.Explain`).

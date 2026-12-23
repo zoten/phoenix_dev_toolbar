@@ -52,7 +52,7 @@ true, missing values are omitted.
 | `#pdt-panel` | `data-pdt-root` (root sid), `data-pdt-sids` (the page's sids, comma separated) |
 | tab section | `data-pdt-tab` (plugin id); every tab is in the DOM, hidden ones too |
 | every event row | `data-pdt-row`, `data-pdt-sid`, `data-pdt-seq`, `data-pdt-duration-us` |
-| `query` | `data-pdt-source`, `data-pdt-error`, `data-pdt-n-plus-one`, `data-pdt-transaction` (`begin`, `commit` or `rollback`) |
+| `query` | `data-pdt-source`, `data-pdt-error`, `data-pdt-n-plus-one`, `data-pdt-transaction` (`begin`, `commit` or `rollback`), `data-pdt-noise` (why it is framework noise); the query count leaves out rows with either of these two |
 | `n-plus-one` (no sid, seq, duration) | `data-pdt-count`, `data-pdt-callbacks` |
 | `callback` | `data-pdt-callback` (`mount`, `handle_event`, ...), `data-pdt-event`, `data-pdt-error` |
 | `render` | `data-pdt-error` |
