@@ -60,6 +60,16 @@ When the project's MCP config has the `phoenix-dev-toolbar` server
 - Where do a click's queries go: `page_summary` (`callbacks.heaviest` names the
   callback with the most queries and its callers), then `page_queries` with
   `group_by: "caller"` and its `event`, then `verbose: true` rows of one caller.
+- How many queries does one click cause (a query budget, a slow button):
+  trigger it alone in a browser, wait a second with the page open, then
+  `page_interaction` with its
+  `event`. `page_callbacks` and the `event` filter see the callback only; this
+  adds the tasks it started, the renders, and `handle_info` and `handle_async`.
+  `callback` and `tasks` are certain, `follow_up` likely, `inferred` a guess
+  (another tab's broadcast or a poll can be in it). Never pin a count while
+  `usable` is false: `reason` says what to do ("Not settled yet" means you read
+  too soon). A test can count differently: seed data, caches, inline jobs, the
+  dead render, async work the test does not wait for.
 - To check a change: `page_summary`, note its `sid`, edit, reload the page,
   then `compare_pages` with `before: sid` (the newest capture of the same path
   after it, or pass `after` or `path`): deltas, N+1 and errors fixed or new

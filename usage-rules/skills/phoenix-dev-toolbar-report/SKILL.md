@@ -1,6 +1,6 @@
 ---
 name: phoenix-dev-toolbar-report
-description: "Use when verifying how a Phoenix page behaves at runtime with phoenix_dev_toolbar: counting queries, finding or confirming the fix of an N+1, timing LiveView callbacks, or checking a page for errors after a code change. Reads PhoenixDevToolbar.Report inside the running dev server, or through the toolbar MCP tools."
+description: "Use when verifying how a Phoenix page behaves at runtime with phoenix_dev_toolbar: counting queries, finding or confirming the fix of an N+1, counting what one click costs before setting a query budget, timing LiveView callbacks, or checking a page for errors after a code change. Reads PhoenixDevToolbar.Report inside the running dev server, or through the toolbar MCP tools."
 ---
 
 # Verify a page with PhoenixDevToolbar.Report
@@ -112,6 +112,26 @@ you measured, then use `Report.compare(sid, after_sid)`, or `Report.sessions(sin
 with `since`; a `list_pages` row also shows its connected mounts in `live_views`, and the request sid covers them in every page tool). Over MCP the loop is: `page_summary`, note the sid, edit,
 reload, `compare_pages(before: sid)`; in Elixir, `Report.compare(before_sid,
 after_sid)` returns the same deltas.
+
+### One click, or a query budget
+
+The `event` filter counts the callback alone. For everything the click caused:
+
+1. Load the page in a browser, trigger the event once, wait a second. Keep
+   the page open: the read asks its LiveView whether work is still in flight.
+2. `page_interaction` with `event: "save"` (`Report.interaction(page, event: "save")`).
+3. `usable: false`: do what `reason` says, then read again. "Not settled yet"
+   means you read within `quiet_ms` (500) of the last activity.
+4. Report `total` with its buckets: `callback` and `tasks` are certain,
+   `follow_up` (renders, other callbacks) likely, `inferred` (`handle_info`,
+   `handle_async`) a guess that can hold another tab's broadcast or a poll.
+   `groups` says which caller runs what.
+
+For a test budget, run the test and compare: its count can differ because of
+seed data, caches, inline jobs, the dead render, or async work it does not wait
+for. `transactions` are counted apart: a test counting raw telemetry events sees
+`begin` and `commit` too. The toolbar is not installed in the test env: count
+there with a plain `:telemetry` handler.
 
 ## 4. Change the code, trigger again, compare
 

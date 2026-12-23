@@ -144,7 +144,8 @@ connect time: tell the user to reconnect it (`/mcp` in Claude Code) to see new
 tools and fields. `serverInfo.version` in the `initialize` reply names the
 running release.
 
-Besides the per-page tools (`page_summary`, `page_queries`, `page_n_plus_one`,
+Besides the per-page tools (`page_summary`, `page_queries`, `page_interaction` (all the
+queries one click caused), `page_n_plus_one`,
 `page_errors`, `page_assigns_shape`, `page_telemetry` with the opt-in Telemetry plugin), the server has `page_report` (a page as
 Markdown) and an `audit_page` prompt (`path`) that runs a whole audit of one page.
 

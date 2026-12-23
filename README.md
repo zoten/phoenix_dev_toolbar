@@ -258,13 +258,15 @@ Agents that drive a browser can open the panel in a tab of its own: `/__pdt/pane
 
 ### MCP server
 
-The toolbar is also an MCP server, at `http://localhost:4000/__pdt/mcp` while your dev server runs. Its read-only tools (`list_pages`, `page_summary`, `page_queries`, `page_callbacks`, `page_n_plus_one`, `page_telemetry`, `page_errors`, `recent_errors`, `page_report`, `page_assigns_shape`, `compare_pages`) return the same data as `Report`, and the `audit_page` prompt runs a whole audit of one page. It is on whenever the toolbar is, answers only clients on this machine (no proxy), and `config :phoenix_dev_toolbar, mcp: false` turns it off.
+The toolbar is also an MCP server, at `http://localhost:4000/__pdt/mcp` while your dev server runs. Its read-only tools (`list_pages`, `page_summary`, `page_queries`, `page_interaction`, `page_callbacks`, `page_n_plus_one`, `page_telemetry`, `page_errors`, `recent_errors`, `page_report`, `page_assigns_shape`, `compare_pages`) return the same data as `Report`, and the `audit_page` prompt runs a whole audit of one page. It is on whenever the toolbar is, answers only clients on this machine (no proxy), and `config :phoenix_dev_toolbar, mcp: false` turns it off.
 
 Check it with a ping, which answers a JSON result:
 
 ```sh
 curl -s -X POST -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' http://localhost:4000/__pdt/mcp
 ```
+
+To know what one click costs, trigger it alone in a browser, wait a second with the page open, and call `page_interaction` (`event: "save"`). It counts the queries of the callback, of the tasks it started, of the renders after it and of the `handle_info` and `handle_async` that follow, and says with `usable` and `reason` whether the number can serve as a query budget.
 
 Without an MCP client (a subagent, a script), call the tools with `curl` and read the JSON text with `jq`. Load the page first: that is a dead render, with no connected mount and no LiveView events. Brief subagents with this recipe:
 
