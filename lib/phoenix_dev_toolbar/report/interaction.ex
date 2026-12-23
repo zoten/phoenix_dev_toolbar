@@ -25,6 +25,7 @@ defmodule PhoenixDevToolbar.Report.Interaction do
           now: integer(),
           alive?: (pid() -> boolean()),
           idle?: boolean(),
+          exited: MapSet.t(Session.sid()),
           patterns: [QueryFrames.pattern()]
         ]
 
@@ -36,7 +37,8 @@ defmodule PhoenixDevToolbar.Report.Interaction do
   @doc """
   `events` and `sessions` are those of one page. `:now` is in the events' unit
   (system time, microseconds), `:idle?` false when a LiveView of the page has
-  tasks in flight or did not answer. Nil without a matching `handle_event`.
+  tasks in flight or did not answer, `:exited` the sids whose LiveView process
+  is gone. Nil without a matching `handle_event`.
   """
   @spec build([Event.t()], [Session.t()], opts()) ::
           PhoenixDevToolbar.Report.interaction() | nil
@@ -99,6 +101,7 @@ defmodule PhoenixDevToolbar.Report.Interaction do
       next?: walked.closed == :next,
       running?: Enum.any?(own, Keyword.fetch!(opts, :alive?)),
       idle?: Keyword.fetch!(opts, :idle?),
+      exited?: opts |> Keyword.get(:exited, MapSet.new()) |> MapSet.member?(event.sid),
       polling?: walked.closed == :cap or (not quiet? and finish - walked.since > @polling_us),
       resumed?:
         resumed?(walked, bounds.next, MapSet.size(own) > 0 or led_to_tasks?(walked, event)),
@@ -328,6 +331,12 @@ defmodule PhoenixDevToolbar.Report.Interaction do
   # Why the counts must not be pinned: what a new read cannot fix first.
   defp reason(%{error: error}) when is_binary(error),
     do: "The event raised: fix the error, then trigger it again."
+
+  # A crash right after the event looks as quiet as a page that is done.
+  defp reason(%{exited?: true}),
+    do:
+      "The LiveView has exited (a crash, a navigation or a closed tab), so the count may be " <>
+        "short: check recent_errors, then trigger the event again and keep the page open."
 
   defp reason(%{dropped?: true}),
     do:

@@ -118,7 +118,15 @@ defmodule DemoWeb.InteractionLive do
     {:noreply, socket}
   end
 
+  def handle_event("crash_later", _params, socket) do
+    query("callback")
+    send(self(), :crash)
+    {:noreply, socket}
+  end
+
   @impl Phoenix.LiveView
+  def handle_info(:crash, _socket), do: raise("handle_info crash")
+
   def handle_info(:start_task, socket), do: {:noreply, hold(socket, :info_task)}
 
   def handle_info(:busy, socket) do

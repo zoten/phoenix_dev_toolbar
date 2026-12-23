@@ -135,14 +135,15 @@ Store, built for IEx and agents:
   `Phoenix.LiveView.Channel.async_pids/1`: only pids come back, no socket or assigns
   (`Debug.live_components/1` does not give a component's private data). One spawned process
   asks them all and is killed after 1 s. Tasks in flight, no answer (a busy LiveView) or
-  an unreadable answer mean not idle. A process that exited is idle. The caller's own
+  an unreadable answer mean not idle. A process that exited is idle, but an event whose own LiveView exited is not `usable`. The caller's own
   LiveView is not called and counts as not idle. The event's tasks are also checked with
   `Process.alive?/1`.
 - **Usable**: `settled` is false while a task of the event is alive, a LiveView is not
   idle or `quiet_ms` has not passed since the last activity. `usable` is false with the
   first of these `reason`s that holds:
 
-  1. the event raised;
+  1. the event raised, or its LiveView has exited since (a crash in a `handle_info`, a
+     navigation, a closed tab: the events do not say which);
   2. a session of the target dropped events (the time of the loss is unknown);
   3. trimming reached the window. It is oldest first (ADR 03), so it did only when a
      session of the window trimmed events and holds no uncounted query older than the

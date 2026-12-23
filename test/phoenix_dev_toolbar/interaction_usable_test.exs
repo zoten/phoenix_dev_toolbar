@@ -127,6 +127,20 @@ defmodule PhoenixDevToolbar.InteractionUsableTest do
     end
   end
 
+  test "a handle_info that crashes after the event hides nothing", %{host: host, sid: sid} do
+    Process.flag(:trap_exit, true)
+    ref = Process.monitor(host.pid)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      render_hook(host, "crash_later", %{})
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}
+    end)
+
+    pause()
+    assert %{callback: %{count: 1}, usable: false, reason: reason} = read(sid)
+    assert reason =~ "has exited"
+  end
+
   test "a page whose LiveView has exited", %{host: host, sid: sid} do
     render_hook(host, "one", %{})
     Process.flag(:trap_exit, true)
@@ -135,7 +149,8 @@ defmodule PhoenixDevToolbar.InteractionUsableTest do
     assert_receive {:DOWN, ^ref, :process, _pid, _reason}
     pause()
 
-    assert %{total: %{count: 1}, settled: true, usable: true} = read(sid)
+    assert %{total: %{count: 1}, usable: false, reason: "The LiveView has exited" <> _} =
+             read(sid)
   end
 
   test "SQL that is not UTF-8 stays readable", %{host: host, sid: sid} do

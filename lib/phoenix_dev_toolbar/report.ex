@@ -941,6 +941,7 @@ defmodule PhoenixDevToolbar.Report do
     {sessions, events} = read(target, [])
     alive = events |> Interaction.started_tasks() |> Enum.filter(&alive?/1) |> MapSet.new()
     idle? = Idle.idle?(sessions)
+    exited = exited(sessions)
     {sessions, events} = read(target, [])
 
     Interaction.build(events, sessions,
@@ -949,6 +950,7 @@ defmodule PhoenixDevToolbar.Report do
       now: now,
       alive?: &MapSet.member?(alive, &1),
       idle?: idle?,
+      exited: exited,
       patterns: caller_patterns()
     )
   end
@@ -957,6 +959,14 @@ defmodule PhoenixDevToolbar.Report do
 
   defp quiet_ms(other),
     do: raise(ArgumentError, "quiet_ms must be a positive integer, got: #{inspect(other)}")
+
+  # The sids whose LiveView process is gone.
+  defp exited(sessions) do
+    for %Session{kind: :live_view, sid: sid, owner: owner} <- sessions,
+        is_pid(owner) and not alive?(owner),
+        into: MapSet.new(),
+        do: sid
+  end
 
   # A task may run on another node (a remote task supervisor): taken as done.
   defp alive?(pid), do: node(pid) == node() and Process.alive?(pid)
