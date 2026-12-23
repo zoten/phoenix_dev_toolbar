@@ -66,7 +66,9 @@ When the project's MCP config has the `phoenix-dev-toolbar` server
   `event`. `page_callbacks` and the `event` filter see the callback only; this
   adds the tasks it started, the renders, and `handle_info` and `handle_async`.
   `callback` and `tasks` are certain, `follow_up` likely, `inferred` a guess
-  (another tab's broadcast or a poll can be in it). Never pin a count while
+  (another tab's broadcast or a poll can be in it). With message tracing (below)
+  its groups name the `message`, and the `handle_async` of the click's own tasks
+  move to `tasks`. Never pin a count while
   `usable` is false: `reason` says what to do ("Not settled yet" means you read
   too soon). A test can count differently: seed data, caches, inline jobs, the
   dead render, async work the test does not wait for.
@@ -97,6 +99,11 @@ When the project's MCP config has the `phoenix-dev-toolbar` server
   when a `commit` was lost). N+1
   groups carry `ran_in` (the callbacks) and `callers` (frames with counts).
   Inferred `handle_info` callbacks have `duration_us: null`: sum with a default.
+  With `{PhoenixDevToolbar.Plugins.LiveView, trace_messages: true}` in the
+  `plugins` config (OTP 27+, opt-in, restart to apply), each `handle_info` and
+  `handle_async` has its own row with `duration_us` and `message` (`:tick`,
+  `{:saved, ...}`, a broadcast's event: a tag, never the content). The render
+  after it is a row of its own.
 - Results are capped (60_000 bytes by default). A `truncated` result has
   `next_offset` and a `hint`: page with `offset: next_offset`, pass `max_bytes`
   (`0` = no cap, for a file), or narrow (filters, `group_by`, lower `limit`, no

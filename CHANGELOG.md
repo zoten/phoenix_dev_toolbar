@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `project_root` in `list_pages`, `page_summary`, MCP instructions and the boot line (ADR 15)
 - Changed counts: `begin`, `commit`, `rollback` are no longer queries or N+1 (ADR 08, 13, 15)
 - `Report.interaction/2`, MCP `page_interaction`: the queries one event caused (ADR 02, 13, 15)
+- `trace_messages: true`: `handle_info` and `handle_async` timed, OTP 27+ (ADR 07, 13, 14, 19)
 - Setup guide, usage rules and skill: several checkouts, screenshots, when to use it
 
 ## [0.0.8] - 2026-12-03

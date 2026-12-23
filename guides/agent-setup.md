@@ -161,7 +161,17 @@ Query and N+1 fields worth knowing (with the repo's `stacktrace: true`):
 - `transaction: "begin"`, `"commit"` or `"rollback"` marks transaction control: listed
   in `page_queries`, left out of counts and N+1 (`queries.transactions`, with its own
   `failed`).
-- Inferred `handle_info` callbacks have `duration_us: null`.
+- Inferred `handle_info` callbacks have `duration_us: null`. On OTP 27+, offer the user
+  message tracing for pages that live on broadcasts and async tasks: each `handle_info`
+  and `handle_async` is then listed with its time, its queries and its `message` (a tag,
+  never the content). It costs a few microseconds per message. Restart the server after
+  the change:
+
+  ```elixir
+  # config/dev.exs: merge into the existing plugins list, if any
+  config :phoenix_dev_toolbar,
+    plugins: [:defaults, {PhoenixDevToolbar.Plugins.LiveView, trace_messages: true}]
+  ```
 
 The before/after loop for checking a change:
 

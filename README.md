@@ -52,9 +52,9 @@ you are working on.
 
 ![A failing query](media/query-error.png)
 
-**LiveView profiler: a slow handle_event**
+**LiveView profiler: a slow handle_event, and timed messages**
 
-![LiveView profiler: a slow handle_event](media/liveview-profiler.png)
+![LiveView profiler: a slow handle_event, a handle_info and a handle_async](media/liveview-profiler.png)
 
 **Assigns, redacted, with the last change highlighted**
 
@@ -137,6 +137,8 @@ config :phoenix_dev_toolbar,
   plugins: [:defaults, {MyApp.Toolbar.Jobs, queues: [:default]}],
   # The Ecto tab flags an N+1 at 5 repeats in one callback: change it, or false
   # plugins: [:defaults, {PhoenixDevToolbar.Plugins.Ecto, n_plus_one: 10}],
+  # Time every handle_info and handle_async of a page (OTP 27+, off by default):
+  # plugins: [:defaults, {PhoenixDevToolbar.Plugins.LiveView, trace_messages: true}],
   # The Process tab reads the page's LiveView every second (60 points kept) and
   # its links and monitors every 5 seconds, only while the tab is open:
   # plugins: [:defaults, {PhoenixDevToolbar.Plugins.Process, sample_ms: 1000, samples: 60, relations_ms: 5000}],
@@ -266,7 +268,7 @@ Check it with a ping, which answers a JSON result:
 curl -s -X POST -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' http://localhost:4000/__pdt/mcp
 ```
 
-To know what one click costs, trigger it alone in a browser, wait a second with the page open, and call `page_interaction` (`event: "save"`). It counts the queries of the callback, of the tasks it started, of the renders after it and of the `handle_info` and `handle_async` that follow, and says with `usable` and `reason` whether the number can serve as a query budget.
+To know what one click costs, trigger it alone in a browser, wait a second with the page open, and call `page_interaction` (`event: "save"`). It counts the queries of the callback, of the tasks it started, of the renders after it and of the `handle_info` and `handle_async` that follow, and says with `usable` and `reason` whether the number can serve as a query budget. With `trace_messages: true` on the LiveView plugin (OTP 27+), each `handle_info` and `handle_async` is timed and named, and the `handle_async` of the click's own tasks count as certain.
 
 Without an MCP client (a subagent, a script), call the tools with `curl` and read the JSON text with `jq`. Load the page first: that is a dead render, with no connected mount and no LiveView events. Brief subagents with this recipe:
 

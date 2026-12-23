@@ -94,6 +94,10 @@ Check, in this order:
   `:handle_info` for queries of the LiveView process, such as PubSub reloads,
   `:async` for task queries, such as `assign_async` or `start_async`; their
   `duration_us` is nil, so sum or sort with a default).
+  When the LiveView plugin runs with `trace_messages: true` (OTP 27+), each
+  `handle_info` and `handle_async` is an entry of its own, `inferred: false`,
+  with its duration, queries and `message` tag. If handle_info time matters and
+  the entries are inferred, suggest that option to the user.
   `queries` counts leave out framework noise (`Phoenix.Ecto.CheckRepoStatus`,
   counted in `queries.noise`) and transaction control (`begin`, `commit`,
   `rollback`, counted in `queries.transactions`, with their own `failed`).
@@ -125,7 +129,8 @@ The `event` filter counts the callback alone. For everything the click caused:
 4. Report `total` with its buckets: `callback` and `tasks` are certain,
    `follow_up` (renders, other callbacks) likely, `inferred` (`handle_info`,
    `handle_async`) a guess that can hold another tab's broadcast or a poll.
-   `groups` says which caller runs what.
+   `groups` says which caller runs what. With `trace_messages: true` a group
+   names its `message`, and the `handle_async` of the click's tasks is in `tasks`.
 
 For a test budget, run the test and compare: its count can differ because of
 seed data, caches, inline jobs, the dead render, or async work it does not wait
