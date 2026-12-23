@@ -24,6 +24,11 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
   @group_by %{"caller" => :caller, "origin" => :origin, "callback" => :callback, "sql" => :sql}
   # What `Session.new_sid/0` makes (12 random bytes, URL-safe Base64).
   @captured_sid_shape ~r/\A[A-Za-z0-9_-]{16}\z/
+  @transaction_sorts %{"time" => :time, "longest" => :longest, "idle" => :idle}
+  # Locks listed per transaction, and per side of a lock conflict, in a compact
+  # result: the ones a finding names are always kept.
+  @transaction_locks 30
+  @side_locks 10
 
   @sid_prop %{
     "type" => "string",
@@ -96,7 +101,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
       tool(
         "page_queries",
         "List a page's Ecto queries",
-        "The Ecto queries run for a page, with SQL, timings, origin (the Repo call site), caller (the LiveView, controller or on_mount frame that led to it; needs the repo's stacktrace: true), and the callback and event they ran in (span is the callback's seq group, as in page_callbacks; callback is request for a query outside any LiveView callback). With the LiveView plugin's trace_messages: true (OTP 27+), a query run by a handle_info or handle_async has callback handle_info or handle_async and message, the message's tag (null otherwise). noise tags framework queries (check_repo_status: Phoenix.Ecto.CheckRepoStatus), which page_summary leaves out of its counts. transaction marks begin, commit and rollback statements: kept in rows, left out of page_summary's counts and of groups. Rows are compact by default (no params, times, stacktrace or timestamp; sql cut to 160 bytes, sql_truncated says when): pass verbose: true for full rows. Filter with callback (e.g. handle_event, request), event, span, seq_from and seq_to (inclusive); total counts the filtered rows. group_by (caller, origin, callback or sql) returns groups instead of rows: each with key, count, total_us, n_plus_one and the first query's sql, most queries first (noise left out); limit applies to groups, total counts groups and queries_total the queries grouped. verbose does not apply to groups, and sort is checked then ignored. Use it to see where the queries of one click go: group_by caller with event, then read the rows of one group with verbose.",
+        "The Ecto queries run for a page, with SQL, timings, origin (the Repo call site), caller (the LiveView, controller or on_mount frame that led to it; needs the repo's stacktrace: true), and the callback and event they ran in (span is the callback's seq group, as in page_callbacks; callback is request for a query outside any LiveView callback). With the LiveView plugin's trace_messages: true (OTP 27+), a query run by a handle_info or handle_async has callback handle_info or handle_async and message, the message's tag (null otherwise). noise tags framework queries (check_repo_status: Phoenix.Ecto.CheckRepoStatus), which page_summary leaves out of its counts. transaction marks begin, commit and rollback statements: kept in rows, left out of page_summary's counts and of groups. txn is the seq of the transaction the query ran in (see page_transactions), lock the database lock it asked for (mode, tables; explicit false is the row lock of an UPDATE or DELETE). Rows are compact by default (no params, times, stacktrace or timestamp; sql cut to 160 bytes, sql_truncated says when): pass verbose: true for full rows. Filter with callback (e.g. handle_event, request), event, span, seq_from and seq_to (inclusive); total counts the filtered rows. group_by (caller, origin, callback or sql) returns groups instead of rows: each with key, count, total_us, n_plus_one and the first query's sql, most queries first (noise left out); limit applies to groups, total counts groups and queries_total the queries grouped. verbose does not apply to groups, and sort is checked then ignored. Use it to see where the queries of one click go: group_by caller with event, then read the rows of one group with verbose.",
         Map.merge(page_props(), %{
           "limit" => int_prop("Maximum queries to return.", 1, 200, 50),
           "offset" => offset_prop(),
@@ -158,6 +163,51 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
               500
             )
         })
+      ),
+      tool(
+        "page_transactions",
+        "List a page's transactions and locks",
+        "Use it for a deadlock, a lock timeout, a page that blocks others or waits, or a transaction open too long. The database transactions of a page, grouped from its queries: outcome (commit, rollback, open, lost), how long each held its connection, and locks, the database locks in the order they were taken (order). mode: for_update, for_no_key_update, for_share, for_key_share; write is the row lock an UPDATE, DELETE or upsert takes without saying so (explicit false); table lock modes; exclusive or shared advisory locks (scope advisory_xact ends with the transaction, advisory_session only with an unlock). tables is empty when unknown; rows is the redacted params preview. held_us is the time from the end of begin to the last statement; on a lock, from the end of its query to the release. idle_us is the part of held_us with no SQL running (Elixir holding the locks), longest_gap the longest such silence and after which query. requested_us is when the lock was asked for, from the end of begin; duration_us of a lock includes any wait. null means unknown, never zero. findings says what is wrong, one sentence each, with certain: true for what the database said or the statements prove, false for an inference from timing or order (waited, opposite_order), which the text words as likely. Findings about other pages come from lock_conflicts. Not seen: locks of processes the toolbar does not track (background jobs, other nodes, a psql session), foreign key and unique index locks, triggers and functions, so no finding does not mean no contention. SQLite has no row locks: transactions only. Rows are compact (sql cut to 160 bytes, no statements): pass verbose: true for every statement.",
+        Map.merge(page_props(), %{
+          "limit" => int_prop("Maximum transactions to return.", 1, 100, 20),
+          "offset" => offset_prop(),
+          "sort" => %{
+            "type" => "string",
+            "enum" => Map.keys(@transaction_sorts),
+            "default" => "time",
+            "description" =>
+              "time (oldest first), longest (held_us first) or idle (idle_us first)."
+          },
+          "locks_only" => %{
+            "type" => "boolean",
+            "description" => "Only transactions that took a lock or have a finding.",
+            "default" => false
+          },
+          "verbose" => %{
+            "type" => "boolean",
+            "description" => "Add every statement, and full SQL and params on the locks.",
+            "default" => false
+          }
+        })
+      ),
+      tool(
+        "lock_conflicts",
+        "Find lock conflicts across pages",
+        "Use it first for a deadlock, a lock timeout, a page blocking others or a transaction open too long: the other side is usually another tab or user, which no page tool shows. Lock findings across every captured page, most severe first: deadlock, lock_timeout and serialization (the database said so), waited (a lock query ended as the transaction holding the same row did), opposite_order (two processes take the same two locks the other way round: the usual cause of a deadlock), session_advisory, lock_outside_transaction (released at once) and held_idle (locks held with no SQL running). text is one sentence you can quote. certain: false is an inference from timing or order, never a fact. sides name each page (path, sid, panel_url), the query (seq) and its transaction (txn), the callback, event and origin, and its locks in order with held_us (on a lock, from the end of its query to the release) and requested_us (from the end of begin). Not seen: locks of processes the toolbar does not track (background jobs, other nodes, a psql session), foreign key and unique index locks, triggers and functions, so an empty result does not mean no contention. SQLite has no row locks.",
+        %{
+          "since" => %{
+            "type" => "string",
+            "description" =>
+              "Only queries after this: a sid from an earlier list_pages or page_summary (after that page started, never that page's own, to check a fix) or an ISO 8601 timestamp."
+          },
+          "limit" => int_prop("Maximum findings to return.", 1, 50, 20),
+          "offset" => offset_prop(),
+          "verbose" => %{
+            "type" => "boolean",
+            "description" => "Full SQL, params and every lock of each side.",
+            "default" => false
+          }
+        }
       ),
       tool(
         "page_n_plus_one",
@@ -449,6 +499,47 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
         nil -> {:error, no_event(sid, event)}
         result -> {:ok, Map.merge(result, %{sid: sid, panel_url: panel_url(opts, sid)})}
       end
+    end
+  end
+
+  defp execute("page_transactions", args, opts) do
+    with {:ok, limit} <- int_arg(args, "limit", 20, 1, 100),
+         {:ok, offset} <- offset_arg(args),
+         {:ok, sort} <- transaction_sort_arg(args),
+         {:ok, locks_only} <- bool_arg(args, "locks_only"),
+         {:ok, verbose} <- bool_arg(args, "verbose"),
+         {:ok, sid} <- resolve(args) do
+      all = Report.transactions(sid, sort: sort, locks_only: locks_only, verbose: verbose)
+      shown = all |> Enum.drop(offset) |> Enum.take(limit)
+
+      {:ok,
+       %{
+         "sid" => sid,
+         "panel_url" => panel_url(opts, sid),
+         "total" => length(all),
+         "returned" => length(shown),
+         "findings" => Report.lock_findings(sid),
+         "transactions" => Enum.map(shown, &compact_transaction(&1, verbose))
+       }}
+    end
+  end
+
+  defp execute("lock_conflicts", args, opts) do
+    with {:ok, since} <- since_arg(args),
+         {:ok, limit} <- int_arg(args, "limit", 20, 1, 50),
+         {:ok, offset} <- offset_arg(args),
+         {:ok, verbose} <- bool_arg(args, "verbose") do
+      all = Report.lock_conflicts(Keyword.put(since, :limit, nil))
+
+      shown =
+        all
+        |> Enum.drop(offset)
+        |> Enum.take(limit)
+        |> Enum.map(fn conflict ->
+          %{conflict | sides: Enum.map(conflict.sides, &side(&1, conflict.seqs, verbose, opts))}
+        end)
+
+      {:ok, %{"total" => length(all), "returned" => length(shown), "conflicts" => shown}}
     end
   end
 
@@ -770,7 +861,7 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
     end
   end
 
-  @compact_keys ~w(seq sid span callback message event origin caller duration_us rows source n_plus_one? noise transaction error)a
+  @compact_keys ~w(seq sid span callback message event origin caller duration_us rows source n_plus_one? noise transaction txn lock error)a
   @sql_preview 160
 
   defp compact(row, true), do: row
@@ -781,6 +872,50 @@ defmodule PhoenixDevToolbar.Mcp.Tools do
     row
     |> Map.take(@compact_keys)
     |> Map.merge(%{sql: row.sql && sql, sql_truncated: is_binary(row.sql) and sql != row.sql})
+  end
+
+  # A transaction's findings are told in full once, beside the rows.
+  defp compact_transaction(transaction, true), do: transaction
+
+  defp compact_transaction(transaction, false) do
+    seqs = Enum.flat_map(transaction.findings, & &1.seqs)
+    findings = Enum.map(transaction.findings, &Map.take(&1, [:kind, :certain, :seqs]))
+
+    compact_locks(%{transaction | findings: findings}, seqs, @transaction_locks)
+  end
+
+  defp compact_locks(%{locks: locks} = item, seqs, max) do
+    shown = Enum.filter(locks, &(&1.order <= max or &1.seq in seqs))
+
+    item
+    |> Map.merge(%{locks: Enum.map(shown, &compact_lock/1), locks_total: length(locks)})
+  end
+
+  defp compact_lock(lock) do
+    sql = cut(lock.sql)
+
+    lock
+    |> Map.merge(%{sql: sql, rows: cut(lock.rows)})
+    |> Map.put(:sql_truncated, sql != lock.sql)
+  end
+
+  defp cut(nil), do: nil
+  defp cut(text), do: Truncate.prefix(text, @sql_preview)
+
+  defp side(side, seqs, verbose, opts) do
+    side
+    |> compact_side(seqs, verbose)
+    |> Map.put(:panel_url, panel_url(opts, side.page_sid))
+  end
+
+  defp compact_side(side, _seqs, true), do: side
+  defp compact_side(side, seqs, false), do: compact_locks(side, seqs, @side_locks)
+
+  defp transaction_sort_arg(args) do
+    case Map.get(args, "sort", "time") do
+      name when is_map_key(@transaction_sorts, name) -> {:ok, @transaction_sorts[name]}
+      _other -> {:error, "sort: one of time, longest or idle."}
+    end
   end
 
   # Filters as Report options: strings stay strings (never atoms), integers

@@ -6,8 +6,9 @@ defmodule PhoenixDevToolbar.Mcp.Cap do
 
   alias PhoenixDevToolbar.Mcp.Json
 
-  @row_tools ~w(list_pages page_queries page_callbacks page_errors recent_errors page_assigns_shape)
-  @row_keys ~w(pages queries groups callbacks errors assigns)
+  @row_tools ~w(list_pages page_queries page_callbacks page_errors recent_errors page_assigns_shape
+                page_transactions lock_conflicts)
+  @row_keys ~w(pages queries groups callbacks errors assigns transactions conflicts)
   @footer_marker "\n---\nsid `"
 
   @type cap :: pos_integer() | :infinity
@@ -122,6 +123,8 @@ defmodule PhoenixDevToolbar.Mcp.Cap do
     "page_queries" => ["filters", "group_by", "a lower limit", "without verbose"],
     "page_callbacks" => ["filters", "a lower limit"],
     "page_errors" => ["a lower limit"],
+    "page_transactions" => ["locks_only", "a lower limit", "without verbose"],
+    "lock_conflicts" => ["since", "a lower limit", "without verbose"],
     "recent_errors" => ["a lower limit"]
   }
 

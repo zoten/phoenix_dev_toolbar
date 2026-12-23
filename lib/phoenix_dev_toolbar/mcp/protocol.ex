@@ -19,7 +19,10 @@ defmodule PhoenixDevToolbar.Mcp.Protocol do
                   "and page_errors for a page, page_report for a page as Markdown, " <>
                   "page_assigns_shape for assign sizes (the page must be open), " <>
                   "page_interaction for the queries one LiveView event caused, recent_errors " <>
-                  "for failures across pages (also after a change). list_pages takes since " <>
+                  "for failures across pages (also after a change). For a deadlock, a lock " <>
+                  "timeout, a page blocking others or a transaction open too long: " <>
+                  "lock_conflicts across pages, then page_transactions for the locks of one " <>
+                  "page, in order. list_pages takes since " <>
                   "(a sid, meaning after that page started, or a time) for " <>
                   "pages captured after an earlier call. To check a change: page_summary, note " <>
                   "its sid, edit, reload the page, then compare_pages with before: sid. " <>

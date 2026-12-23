@@ -57,6 +57,7 @@ defmodule PhoenixDevToolbar.Report do
   alias PhoenixDevToolbar.Report.Messages
   alias PhoenixDevToolbar.Session
   alias PhoenixDevToolbar.Store
+  alias PhoenixDevToolbar.Transactions
   alias PhoenixDevToolbar.Truncate
 
   @slowest 5
@@ -66,6 +67,9 @@ defmodule PhoenixDevToolbar.Report do
   @unattributed_origins 5
   @heaviest_callers 5
   @sql_preview 160
+  @lock_findings 20
+  @summary_findings 5
+  @summary_locks 10
   @group_keys [:caller, :origin, :callback, :sql]
   @n_plus_one_callers 5
   @query_brief [
@@ -158,6 +162,11 @@ defmodule PhoenixDevToolbar.Report do
   failed one is still in `errors/2`. `n_plus_one?` marks the query
   that reached the N+1 threshold and every repetition after it, as the Ecto
   tab does.
+
+  `txn` is the `seq` of the transaction the query ran in (its `begin`, or the
+  first statement seen of a partial one, see `t:transaction/0`), nil outside
+  any. `lock` is the lock it asked for (the explicit one when it asked for
+  several), nil without one.
   """
   @type query :: %{
           sid: sid(),
@@ -182,7 +191,9 @@ defmodule PhoenixDevToolbar.Report do
           noise: String.t() | nil,
           transaction: :begin | :commit | :rollback | nil,
           stacktrace: [String.t()],
-          n_plus_one?: boolean()
+          n_plus_one?: boolean(),
+          txn: pos_integer() | nil,
+          lock: %{mode: atom(), tables: [String.t()], explicit: boolean()} | nil
         }
 
   @typedoc """
@@ -446,6 +457,203 @@ defmodule PhoenixDevToolbar.Report do
           optional(atom()) => term()
         }
 
+  @typedoc "How a transaction ended: see `t:transaction/0`."
+  @type transaction_outcome :: :commit | :rollback | :open | :lost
+
+  @typedoc "What a `t:lock_finding/0` is about."
+  @type lock_finding_kind ::
+          :deadlock
+          | :lock_timeout
+          | :serialization
+          | :waited
+          | :opposite_order
+          | :session_advisory
+          | :lock_outside_transaction
+          | :held_idle
+
+  @typedoc """
+  One lock a transaction asked for, read from its SQL; `order` is its place in
+  the transaction, from 1.
+
+  `mode` is a row lock clause (`:for_update`, `:for_no_key_update`,
+  `:for_share`, `:for_key_share`), `:write` for the row lock an `UPDATE`,
+  `DELETE` or `ON CONFLICT DO UPDATE` takes without saying so (`explicit:
+  false`), a `LOCK TABLE` mode (`:exclusive`, `:access_exclusive`, ...), or
+  `:exclusive` / `:shared` for an advisory lock. `scope` is `:row`, `:table`,
+  `:advisory_xact` (released with the transaction) or `:advisory_session`
+  (released only by an unlock). `tables` is empty when unknown. `rows` is the
+  query's redacted params preview, the only hint of which rows.
+
+  `requested_us` is when the query was sent, from the end of `begin`;
+  `duration_us` its whole time, any wait included; `held_us` from the end of the
+  query to the transaction's end (for an `:open` or `:lost` one, to the last
+  statement seen: at least that long). `result` is `:acquired`, `:none` (no row,
+  nothing locked), `:failed`, or `:unknown` (a `pg_try_advisory_*`, whose answer
+  is not captured). Unknown times are nil, never guessed.
+  """
+  @type lock :: %{
+          order: pos_integer(),
+          mode: atom(),
+          explicit: boolean(),
+          scope: :row | :table | :advisory_xact | :advisory_session,
+          tables: [String.t()],
+          rows: String.t() | nil,
+          option: :nowait | :skip_locked | :try | nil,
+          seq: pos_integer(),
+          origin: String.t() | nil,
+          requested_us: non_neg_integer() | nil,
+          duration_us: non_neg_integer(),
+          held_us: non_neg_integer() | nil,
+          result: :acquired | :none | :failed | :unknown,
+          sql: String.t() | nil
+        }
+
+  @typedoc """
+  Something wrong, or risky, with locks. `text` is one sentence with the names
+  and numbers, `seqs` the queries it is about, `transactions` the `seq` of their
+  transactions, `count` how often it was seen (for `:opposite_order`, the
+  transactions that follow one of the two orders). `certain: false` is an
+  inference from timing or order, worded "likely".
+
+  `:deadlock`, `:lock_timeout`, `:serialization` (the database said so),
+  `:lock_outside_transaction` (released as soon as the query ended),
+  `:session_advisory` (commit does not release it), `:opposite_order` (two
+  processes take the same two locks the other way round), `:waited` (a lock
+  query ended as the transaction holding the same row did) and `:held_idle`
+  (locks held for 100 ms or more with no SQL running).
+  """
+  @type lock_finding :: %{
+          kind: lock_finding_kind(),
+          certain: boolean(),
+          text: String.t(),
+          seqs: [pos_integer()],
+          transactions: [pos_integer()],
+          count: pos_integer()
+        }
+
+  @typedoc "One statement of a `t:transaction/0`, with `verbose: true`."
+  @type statement :: %{
+          seq: pos_integer(),
+          at: DateTime.t(),
+          sql: String.t() | nil,
+          params: String.t() | nil,
+          duration_us: non_neg_integer(),
+          rows: non_neg_integer() | nil,
+          error: String.t() | nil,
+          transaction: :begin | :commit | :rollback | nil
+        }
+
+  @typedoc """
+  One database transaction of a page, grouped from its Ecto queries per process
+  and repo. A nested `Repo.transaction` is not a transaction of its own.
+
+  `seq` is its `begin`, `end_seq` its `commit` or `rollback`. `outcome` is
+  `:commit`, `:rollback`, `:open` (no end captured yet) or `:lost` (the process
+  went on without it: connection lost, or the end dropped). `partial: true` is
+  an end whose `begin` was not captured: `seq` is the first statement seen and
+  its times are nil.
+
+  `held_us` is from the end of `begin`, when the connection was had, to the end
+  of the last statement: the time the connection and the locks were held.
+  `sql_us` is the time in statements and `idle_us` the rest, spent in Elixir;
+  `longest_gap` is the longest silence and the query before it. `queries` counts
+  statements but `begin`, `commit` and `rollback`. `retry_of` is the `seq` of
+  the transaction that had just failed with the same origin, process and repo.
+  `callback`, `event`, `message`, `view`, `origin` and `caller` are where it ran,
+  as on `t:query/0`.
+  """
+  @type transaction :: %{
+          required(:sid) => sid(),
+          required(:seq) => pos_integer(),
+          required(:end_seq) => pos_integer() | nil,
+          required(:repo) => String.t() | nil,
+          required(:at) => DateTime.t(),
+          required(:outcome) => transaction_outcome(),
+          required(:partial) => boolean(),
+          required(:error) => String.t() | nil,
+          required(:error_kind) =>
+            :deadlock | :lock_timeout | :serialization | :statement_timeout | :other | nil,
+          required(:held_us) => non_neg_integer() | nil,
+          required(:sql_us) => non_neg_integer() | nil,
+          required(:idle_us) => non_neg_integer() | nil,
+          required(:longest_gap) => %{us: non_neg_integer(), after_seq: pos_integer()} | nil,
+          required(:queries) => non_neg_integer(),
+          required(:locks) => [lock()],
+          required(:findings) => [lock_finding()],
+          required(:retry_of) => pos_integer() | nil,
+          required(:callback) => atom(),
+          required(:event) => String.t() | nil,
+          required(:message) => String.t() | nil,
+          required(:view) => module() | nil,
+          required(:origin) => String.t() | nil,
+          required(:caller) => String.t() | nil,
+          optional(:statements) => [statement()]
+        }
+
+  @typedoc "A `t:transaction/0` as `summary/2` lists it by default."
+  @type transaction_brief :: %{
+          sid: sid(),
+          seq: pos_integer(),
+          outcome: transaction_outcome(),
+          partial: boolean(),
+          held_us: non_neg_integer() | nil,
+          idle_us: non_neg_integer() | nil,
+          queries: non_neg_integer(),
+          locks: [
+            %{
+              mode: atom(),
+              tables: [String.t()],
+              held_us: non_neg_integer() | nil,
+              result: atom()
+            }
+          ],
+          locks_total: non_neg_integer(),
+          callback: atom(),
+          event: String.t() | nil,
+          origin: String.t() | nil
+        }
+
+  @typedoc """
+  One side of a `t:lock_conflict/0`: the query `seq` it names, in transaction
+  `txn` (nil outside one, and then `outcome` and `held_us` are nil), on page
+  `path` (`page_sid` reads it whole).
+  """
+  @type lock_side :: %{
+          sid: sid(),
+          page_sid: sid(),
+          path: String.t() | nil,
+          seq: pos_integer(),
+          txn: pos_integer() | nil,
+          outcome: transaction_outcome() | nil,
+          held_us: non_neg_integer() | nil,
+          callback: atom(),
+          event: String.t() | nil,
+          message: String.t() | nil,
+          view: module() | nil,
+          origin: String.t() | nil,
+          locks: [lock()]
+        }
+
+  @typedoc "A `t:lock_finding/0` across pages, with its sides and the time of its newest query."
+  @type lock_conflict :: %{
+          kind: lock_finding_kind(),
+          certain: boolean(),
+          text: String.t(),
+          seqs: [pos_integer()],
+          transactions: [pos_integer()],
+          count: pos_integer(),
+          at: DateTime.t(),
+          sides: [lock_side()]
+        }
+
+  @typedoc "An option of `transactions/2`."
+  @type transactions_opt ::
+          {:children, boolean()}
+          | {:sort, :time | :longest | :idle}
+          | {:locks_only, boolean()}
+          | {:limit, non_neg_integer() | nil}
+          | {:verbose, boolean()}
+
   @typedoc "An option of `summary/2`."
   @type summary_opt ::
           {:verbose, boolean()}
@@ -484,6 +692,11 @@ defmodule PhoenixDevToolbar.Report do
   queries (tie: more query time), nil when none ran a query. `telemetry`
   counts the events of the opt-in Telemetry plugin (ADR 18), zero when it is
   not attached, with its top #{@slowest} names by time in `by_name`.
+  `transactions` counts the page's transactions (not the statements of
+  `queries.transactions`), those that took a lock, lists the #{@slowest} held
+  longest and at most #{@summary_findings} of the `findings_total` lock findings
+  (see `transactions/2`). No finding does not mean no contention: locks of
+  untracked processes (a background job, another node) are not seen.
   """
   @type summary :: %{
           sids: [sid()],
@@ -518,6 +731,13 @@ defmodule PhoenixDevToolbar.Report do
             heaviest: heaviest_callback() | nil
           },
           renders: %{count: non_neg_integer(), total_us: non_neg_integer()},
+          transactions: %{
+            count: non_neg_integer(),
+            with_locks: non_neg_integer(),
+            longest: [transaction_brief() | transaction()],
+            findings: [lock_finding()],
+            findings_total: non_neg_integer()
+          },
           telemetry: %{
             count: non_neg_integer(),
             errors: non_neg_integer(),
@@ -713,9 +933,10 @@ defmodule PhoenixDevToolbar.Report do
       {[first | _] = sessions, events} ->
         owners = owners(events, sessions)
         places = places(events, sessions)
+        built = Transactions.build(events, incomplete: incomplete(sessions))
 
         {control, rows} =
-          events |> queries_of(owners, places, threshold(opts)) |> transactions()
+          events |> queries_of(owners, places, threshold(opts), built.queries) |> split_control()
 
         {noise, queries} = noise(rows)
         joined = places.joined
@@ -751,6 +972,8 @@ defmodule PhoenixDevToolbar.Report do
             heaviest: heaviest(callbacks, queries, joined, brief)
           },
           renders: %{count: length(renders), total_us: total(renders)},
+          transactions:
+            transaction_summary(built, owners, places, Keyword.get(opts, :verbose, false)),
           telemetry: telemetry_summary(events),
           errors: events |> errors_of(owners) |> Enum.map(&error_item(&1, brief)),
           dropped: sessions |> Enum.map(& &1.dropped) |> Enum.sum(),
@@ -819,9 +1042,11 @@ defmodule PhoenixDevToolbar.Report do
   @spec queries(target(), [queries_opt()]) :: [query()]
   def queries(target, opts \\ []) do
     {sessions, events} = read(target, opts)
+    owners = owners(events, sessions)
+    places = places(events, sessions)
 
     events
-    |> queries_of(owners(events, sessions), places(events, sessions), threshold(opts))
+    |> queries_of(owners, places, threshold(opts), Transactions.index(events))
     |> matching(opts, [:callback, :event, :span, :seq_from, :seq_to])
   end
 
@@ -840,7 +1065,7 @@ defmodule PhoenixDevToolbar.Report do
   """
   @spec query_groups(target(), group_by(), [query_groups_opt()]) :: [query_group()]
   def query_groups(target, by, opts \\ []) when by in @group_keys do
-    {_control, rows} = target |> queries(opts) |> transactions()
+    {_control, rows} = target |> queries(opts) |> split_control()
 
     rows
     |> maybe_reject_noise(Keyword.get(opts, :noise, false))
@@ -929,6 +1154,86 @@ defmodule PhoenixDevToolbar.Report do
   defp match_filter?(row, {:span, value}), do: row.span == value
   defp match_filter?(row, {:seq_from, value}), do: row.seq >= value
   defp match_filter?(row, {:seq_to, value}), do: row.seq <= value
+
+  @doc """
+  The database transactions of `target` with the locks each took, in order (see
+  `t:transaction/0` and `t:lock/0`), and what was found about them.
+
+  Options: `children:`; `sort:` `:time` (default, oldest first), `:longest`
+  (`held_us`) or `:idle` (`idle_us`); `locks_only:` (only those with a lock or a
+  finding); `limit:`; `verbose:` (add `statements`). Findings about a query in
+  no transaction are in `lock_findings/2`. On SQLite transactions are read, row
+  locks are not (it has none).
+
+  Only what the page's processes ran is read: locks of untracked processes (a
+  background job, another node), foreign key locks and those taken in triggers
+  or functions are not seen, so no lock here does not mean not blocked.
+  """
+  @spec transactions(target(), [transactions_opt()]) :: [transaction()]
+  def transactions(target, opts \\ []) do
+    {sessions, events} = read(target, opts)
+    owners = owners(events, sessions)
+    places = places(events, sessions)
+    verbose? = Keyword.get(opts, :verbose, false)
+
+    events
+    |> Transactions.build(incomplete: incomplete(sessions))
+    |> Map.fetch!(:transactions)
+    |> maybe_locks_only(Keyword.get(opts, :locks_only, false))
+    |> sort_transactions(Keyword.get(opts, :sort, :time))
+    |> limit(opts[:limit])
+    |> Enum.map(&transaction_item(&1, owners, places, verbose?))
+  end
+
+  @doc """
+  What was found about the locks of `target`, most severe first (see
+  `t:lock_finding/0`), those of queries in no transaction included. Options:
+  `children:` and `limit:` (default #{@lock_findings}, `nil` for all). `[]` does
+  not mean no contention: see `transactions/2` for what is not seen, and
+  `lock_conflicts/1` for the other pages.
+  """
+  @spec lock_findings(target(), keyword()) :: [lock_finding()]
+  def lock_findings(target, opts \\ []) do
+    {sessions, events} = read(target, opts)
+
+    events
+    |> Transactions.build(incomplete: incomplete(sessions))
+    |> Map.fetch!(:findings)
+    |> limit(Keyword.get(opts, :limit, @lock_findings))
+    |> Enum.map(&finding_item/1)
+  end
+
+  @doc """
+  The lock findings across every page the Store holds, most severe first: a
+  deadlock, a wait or an opposite order usually involves another tab or user,
+  which no page lookup would show. Each side carries its page `path`, `page_sid`
+  and where the code ran.
+
+  Options: `:since` (as `recent_errors/1`: a sid, only queries after that page
+  started and never its own; or a `DateTime`; anything else gives `[]`) and
+  `:limit` (default #{@lock_findings}, `nil` for all). Reads the events of at most
+  the capped number of sessions the Store holds. `[]` does not mean no
+  contention: locks of untracked processes (a background job, another node) are
+  not seen.
+
+      Report.lock_conflicts()
+      #=> [%{kind: :deadlock, certain: true, text: "The database reported a deadlock ...",
+      #      sides: [%{path: "/transfer", callback: :handle_event, ...}], ...}, ...]
+  """
+  @spec lock_conflicts([recent_errors_opt()]) :: [lock_conflict()]
+  def lock_conflicts(opts \\ []) do
+    all = all_sessions()
+
+    case cursor(all, opts[:since]) do
+      :none ->
+        []
+
+      {after_us, own_page} ->
+        all
+        |> Enum.reject(&own_page?(&1, own_page))
+        |> conflicts_of(after_us, Keyword.get(opts, :limit, @lock_findings))
+    end
+  end
 
   @doc """
   The repeated queries of `target`, most recent first.
@@ -1136,6 +1441,215 @@ defmodule PhoenixDevToolbar.Report do
   defp in_order(entries, _messages),
     do: Enum.sort_by(entries, &{DateTime.to_unix(&1.at, :microsecond), &1.seq})
 
+  ## Transactions
+
+  # Sessions that lost events: a silence in them may be a dropped query.
+  defp incomplete(sessions) do
+    for %Session{sid: sid, dropped: dropped, trimmed: trimmed} <- sessions,
+        dropped > 0 or trimmed > 0,
+        into: MapSet.new(),
+        do: sid
+  end
+
+  defp lock_tag(nil), do: nil
+
+  defp lock_tag(%{spec: spec}),
+    do: %{mode: spec.mode, tables: spec.tables, explicit: spec.explicit}
+
+  defp maybe_locks_only(transactions, true),
+    do: Enum.filter(transactions, &(&1.locks != [] or &1.findings != []))
+
+  defp maybe_locks_only(transactions, _all), do: transactions
+
+  # Unknown times last.
+  defp sort_transactions(transactions, :longest), do: by_time(transactions, :held_us)
+  defp sort_transactions(transactions, :idle), do: by_time(transactions, :idle_us)
+  defp sort_transactions(transactions, _time), do: transactions
+
+  defp by_time(transactions, key),
+    do: Enum.sort_by(transactions, &(Map.fetch!(&1, key) || -1), :desc)
+
+  defp transaction_item(txn, owners, places, verbose?) do
+    place = place(txn.event, places)
+    stacktrace = txn.event.data[:stacktrace] || []
+
+    item = %{
+      sid: txn.sid,
+      seq: txn.seq,
+      end_seq: txn.end_seq,
+      repo: module_name(txn.repo),
+      at: datetime(txn.at),
+      outcome: txn.outcome,
+      partial: txn.partial,
+      error: txn.error,
+      error_kind: txn.error_kind,
+      held_us: txn.held_us,
+      sql_us: txn.sql_us,
+      idle_us: txn.idle_us,
+      longest_gap: txn.longest_gap && Map.take(txn.longest_gap, [:us, :after_seq]),
+      queries: txn.count,
+      locks: Enum.map(txn.locks, &lock_item/1),
+      findings: Enum.map(txn.findings, &finding_item/1),
+      retry_of: txn.retry_of,
+      callback: place.callback,
+      event: place.event,
+      message: place.message,
+      view: place.view,
+      origin: origin(txn.event, owners),
+      caller: QueryFrames.caller(stacktrace, places.patterns)
+    }
+
+    maybe_statements(item, txn, verbose?)
+  end
+
+  defp maybe_statements(item, txn, true),
+    do: Map.put(item, :statements, Enum.map(txn.statements, &statement_item/1))
+
+  defp maybe_statements(item, _txn, _brief), do: item
+
+  defp statement_item(statement) do
+    %{
+      seq: statement.seq,
+      at: datetime(statement.at),
+      sql: statement.sql,
+      params: statement.params,
+      duration_us: statement.duration,
+      rows: rows(statement.result),
+      error: statement.error,
+      transaction: statement.control
+    }
+  end
+
+  # Never the raw params a lock is matched on.
+  defp lock_item(%{spec: spec} = lock) do
+    %{
+      order: Map.get(lock, :order, 1),
+      mode: spec.mode,
+      explicit: spec.explicit,
+      scope: spec.scope,
+      tables: spec.tables,
+      rows: lock.rows,
+      option: spec.option,
+      seq: lock.seq,
+      origin: lock.origin,
+      requested_us: Map.get(lock, :requested_us),
+      duration_us: lock.duration,
+      held_us: Map.get(lock, :held_us),
+      result: lock.result,
+      sql: lock.sql
+    }
+  end
+
+  defp finding_item(finding),
+    do: Map.take(finding, [:kind, :certain, :text, :seqs, :transactions, :count])
+
+  defp transaction_summary(built, owners, places, verbose?) do
+    longest =
+      built.transactions
+      |> sort_transactions(:longest)
+      |> Enum.take(@slowest)
+      |> Enum.map(&transaction_item(&1, owners, places, false))
+
+    %{
+      count: length(built.transactions),
+      with_locks: Enum.count(built.transactions, &(&1.locks != [])),
+      longest: Enum.map(longest, &transaction_brief(&1, verbose?)),
+      findings: built.findings |> Enum.take(@summary_findings) |> Enum.map(&finding_item/1),
+      findings_total: length(built.findings)
+    }
+  end
+
+  defp transaction_brief(transaction, true), do: transaction
+
+  defp transaction_brief(transaction, _brief) do
+    transaction
+    |> Map.take([:sid, :seq, :outcome, :partial, :held_us, :idle_us, :queries])
+    |> Map.merge(Map.take(transaction, [:callback, :event, :origin]))
+    |> Map.merge(%{
+      locks:
+        transaction.locks
+        |> Enum.take(@summary_locks)
+        |> Enum.map(&Map.take(&1, [:mode, :tables, :held_us, :result])),
+      locks_total: length(transaction.locks)
+    })
+  end
+
+  # One read of each session, as `recent_errors/1`; places are built only for
+  # the pages a shown finding is on.
+  defp conflicts_of(sessions, after_us, limit) do
+    events = Map.new(sessions, &{&1.sid, events(&1.sid)})
+
+    queries =
+      for {_sid, list} <- events,
+          %Event{plugin: :ecto, kind: :query, at: at} = event <- list,
+          at > after_us,
+          do: event
+
+    built = Transactions.build(queries, incomplete: incomplete(sessions))
+    shown = limit(built.findings, limit)
+    by_seq = Map.new(queries, &{&1.seq, &1})
+    by_id = Map.new(built.transactions, &{&1.seq, &1})
+
+    pages =
+      for finding <- shown, side <- finding.sides, uniq: true do
+        by_seq[side_seq(side)].sid
+      end
+
+    pages =
+      for %Session{sid: sid} = session <- sessions, sid in pages, into: %{} do
+        list = Map.fetch!(events, sid)
+
+        {sid,
+         %{
+           path: session.path,
+           page_sid: PageLookup.root(sid),
+           owners: owners(list, [session]),
+           places: places(list, [session])
+         }}
+      end
+
+    Enum.map(shown, fn finding ->
+      sides = Enum.map(finding.sides, &lock_side(&1, by_seq, by_id, built.queries, pages))
+      at = finding.seqs |> Enum.map(&by_seq[&1].at) |> Enum.max()
+
+      finding |> finding_item() |> Map.merge(%{at: datetime(at), sides: sides})
+    end)
+  end
+
+  defp side_seq({:txn, _id, seq}), do: seq
+  defp side_seq({:query, seq}), do: seq
+
+  defp lock_side(side, by_seq, by_id, index, pages) do
+    seq = side_seq(side)
+    event = Map.fetch!(by_seq, seq)
+    page = Map.fetch!(pages, event.sid)
+    place = place(event, page.places)
+    txn = side_transaction(side, by_id)
+
+    %{
+      sid: event.sid,
+      page_sid: page.page_sid,
+      path: page.path,
+      seq: seq,
+      txn: txn && txn.seq,
+      outcome: txn && txn.outcome,
+      held_us: txn && txn.held_us,
+      callback: place.callback,
+      event: place.event,
+      message: place.message,
+      view: place.view,
+      origin: origin(event, page.owners),
+      locks: side_locks(txn, Map.fetch!(index, seq))
+    }
+  end
+
+  defp side_transaction({:txn, id, _seq}, by_id), do: Map.fetch!(by_id, id)
+  defp side_transaction({:query, _seq}, _by_id), do: nil
+
+  defp side_locks(nil, %{lock: nil}), do: []
+  defp side_locks(nil, %{lock: lock}), do: [lock_item(lock)]
+  defp side_locks(txn, _query), do: Enum.map(txn.locks, &lock_item/1)
+
   ## Reading the Store
 
   defp all_sessions do
@@ -1259,12 +1773,13 @@ defmodule PhoenixDevToolbar.Report do
     }
   end
 
-  defp queries_of(events, owners, places, threshold) do
+  defp queries_of(events, owners, places, threshold, index) do
     flagged = flagged(events, threshold)
 
     for %Event{plugin: :ecto, kind: :query, data: data} = event <- events do
       place = place(event, places)
       stacktrace = data[:stacktrace] || []
+      in_txn = Map.get(index, event.seq, %{txn: nil, lock: nil})
 
       %{
         sid: event.sid,
@@ -1289,7 +1804,9 @@ defmodule PhoenixDevToolbar.Report do
         noise: QueryFrames.noise(data),
         transaction: QueryFrames.transaction(data),
         stacktrace: stacktrace,
-        n_plus_one?: MapSet.member?(flagged, event.seq)
+        n_plus_one?: MapSet.member?(flagged, event.seq),
+        txn: in_txn.txn,
+        lock: lock_tag(in_txn.lock)
       }
     end
   end
@@ -1301,7 +1818,7 @@ defmodule PhoenixDevToolbar.Report do
   defp failed(queries), do: Enum.count(queries, &(&1.error != nil))
 
   # {transaction statements, the rest}: control statements are not queries.
-  defp transactions(queries), do: Enum.split_with(queries, &(&1.transaction != nil))
+  defp split_control(queries), do: Enum.split_with(queries, &(&1.transaction != nil))
 
   # The query events counts and times are made of (transaction statements not).
   defp counted_queries(events) do

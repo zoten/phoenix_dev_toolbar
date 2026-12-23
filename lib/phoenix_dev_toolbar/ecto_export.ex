@@ -23,6 +23,7 @@ defmodule PhoenixDevToolbar.EctoExport do
   alias PhoenixDevToolbar.Plugins
   alias PhoenixDevToolbar.QueryFrames
   alias PhoenixDevToolbar.Store
+  alias PhoenixDevToolbar.Transactions
 
   @max_explains 50
   @budget_ms 15_000
@@ -167,9 +168,12 @@ defmodule PhoenixDevToolbar.EctoExport do
     flagged = n_plus_one(events, Keyword.get(opts, :threshold, 5))
     queries = Enum.filter(events, &(&1.kind == :query))
     plans = explain_all(queries, opts)
+    index = Transactions.index(events)
 
     for event <- queries do
-      Map.merge(short(event), full(event, opts[:root], flagged, plans))
+      short(event)
+      |> Map.merge(full(event, opts[:root], flagged, plans))
+      |> Map.merge(locking(Map.get(index, event.seq, %{txn: nil, lock: nil})))
     end
   end
 
@@ -202,6 +206,17 @@ defmodule PhoenixDevToolbar.EctoExport do
       "explain" => explain(event, plans)
     }
   end
+
+  defp locking(%{txn: txn, lock: lock}), do: %{"txn" => txn, "lock" => lock_tag(lock)}
+
+  defp lock_tag(nil), do: nil
+
+  defp lock_tag(%{spec: spec}),
+    do: %{
+      "mode" => Atom.to_string(spec.mode),
+      "tables" => spec.tables,
+      "explicit" => spec.explicit
+    }
 
   defp location([first | _rest]), do: first
   defp location(_stacktrace), do: nil

@@ -30,11 +30,11 @@ defmodule PhoenixDevToolbar.Mcp.ToolsTest do
     message
   end
 
-  test "list/0 describes twelve read-only tools with strict schemas" do
+  test "list/0 describes fourteen read-only tools with strict schemas" do
     tools = Tools.list()
 
     assert Enum.map(tools, & &1["name"]) ==
-             ~w(list_pages page_summary page_queries page_callbacks page_interaction page_n_plus_one page_telemetry page_errors recent_errors compare_pages page_report page_assigns_shape)
+             ~w(list_pages page_summary page_queries page_callbacks page_interaction page_transactions lock_conflicts page_n_plus_one page_telemetry page_errors recent_errors compare_pages page_report page_assigns_shape)
 
     for tool <- tools do
       assert tool["annotations"] == %{"readOnlyHint" => true}
@@ -551,7 +551,7 @@ defmodule PhoenixDevToolbar.Mcp.ToolsTest do
       %{"queries" => [row | _]} = call!("page_queries", %{"sid" => sid})
 
       assert row |> Map.keys() |> Enum.sort() ==
-               ~w(callback caller duration_us error event message n_plus_one? noise origin rows seq sid source span sql sql_truncated transaction)
+               ~w(callback caller duration_us error event lock message n_plus_one? noise origin rows seq sid source span sql sql_truncated transaction txn)
 
       assert row["sql_truncated"] == false
 
