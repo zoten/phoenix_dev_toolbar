@@ -203,30 +203,81 @@ size of the assigns.
   assigns; a flood stops the tracer; both patterns match on the CI matrix. Repeat
   the overhead measurement on the final code and write it in ADR 19.
 
-### T6: transactions (combined review)
+### T6: transactions and locks (T6a the model and its readers for agents, T6b the tab; reviewed apart)
 
-- `plugins/ecto.ex` `collect/3`: a `begin` that succeeded puts a unique integer in
-  the process dictionary under `{:pdt_txn, repo}`, queries of that repo are
-  stamped with it as `txn`, `commit` and `rollback` are stamped and erase it. A
-  query that reports a `queue_time` waited for a connection, so it cannot be
-  inside a transaction: it erases a leftover id (a lost connection sends no
-  `rollback`).
-- `lock`, only inside a transaction: `:update`, `:no_key_update`, `:share`,
-  `:key_share` or `:advisory`, read from the raw SQL's last 200 bytes (the
-  `FOR ...` clause) and first 200 (`pg_advisory`). The stored SQL is cut, the raw
-  one is not.
-- `Report.transactions/2` and MCP `page_transactions`: per transaction `repo`,
-  `held_us` (from `begin` to its end), `outcome` (`commit`, `rollback`, `open`), the
-  error that ended it (a deadlock reads as one), `queries`, `locks` in order (mode,
-  source, SQL preview, redacted params, wait included in `duration_us`), callback
-  and event. `sort: "longest"`. A `begin` with the origin of a transaction that
-  just failed in the same span is marked `retry: true`.
-- Ecto tab: `data-pdt-txn` and a `txn` tag on the rows, no grouping yet.
-- ADR 08, 13, 15. Open limits: plain `UPDATE` and foreign key locks, the row order
-  of a multi row `FOR UPDATE`, savepoints, two dynamic repos of one module nested
-  in each other, and a lock wait looks like a slow query.
-- Tests: SQLite for grouping, rollback, nesting and two parallel tasks; Postgres
-  (`:postgres`) for lock modes, a real deadlock and its retry.
+Measured on Postgres 17 with Ecto: inside a transaction (or `Repo.checkout`) no query has
+a `queue_time`, `begin` always has one; a nested `Repo.transaction` emits nothing; a
+query that waited 200 ms for a row lock ended within 1 ms of the holder's `commit`; a
+deadlock reads `40P01 (deadlock_detected)` on the victim's query, then `rollback`; a
+`NOWAIT` failure reads `55P03 (lock_not_available)`; an aborted `commit` reads `rollback`.
+
+**Built at read time, nothing new in the host's processes** (replaces the process
+dictionary id first planned): `PhoenixDevToolbar.Transactions` is a pure fold over stored
+Ecto events, grouped by `{sid, hd(pids), repo}` in `seq` order.
+
+- `begin` that succeeded opens; `commit` or `rollback` closes; queries without
+  `queue_time` in between belong to it. A query with a `queue_time`, or another `begin`,
+  proves the connection was lost: the open one ends as `lost`. Still open: `open`. An end
+  whose `begin` was trimmed: `partial: true`, its times unknown (nil), never guessed.
+- Times: `held_us` from the end of `begin` to the end of the last statement; `sql_us`;
+  `idle_us` = held minus SQL (the connection and the locks held while Elixir did something
+  else) and `longest_gap` (`us`, `after_seq`).
+- The one hot path change: when the stored SQL is cut, the raw one's last 200 bytes are
+  stored too (`sql_tail`), since a `FOR UPDATE` clause is at the end.
+
+**Locks** (`PhoenixDevToolbar.Locks`, pure, read time; string literals and comments never
+match):
+
+- Explicit: `FOR UPDATE | NO KEY UPDATE | SHARE | KEY SHARE` with `OF`, `NOWAIT`, `SKIP
+  LOCKED`, in a subquery too; `LOCK IN SHARE MODE`; `LOCK TABLE ... IN x MODE`;
+  `pg_advisory_*` and `pg_try_advisory_*` (session or transaction scope, shared or not).
+- Implied: `UPDATE`, `DELETE`, `INSERT ... ON CONFLICT DO UPDATE`: mode `write`,
+  `explicit: false`. Most deadlocks need no `FOR UPDATE`.
+- Each: `mode`, `explicit`, `scope`, `tables` (joins included, `OF` respected), `rows` (the
+  redacted params preview), `wait` option, `seq`, `origin`, `requested_us` and `held_us`
+  relative to the transaction, `duration_us` (any wait included), `result` (`acquired`,
+  `none`: no rows, `failed`). SQLite has no row locks: transactions only.
+
+**Findings**, each with a `kind`, a plain sentence, the seqs, and `certain` true or false:
+
+| Kind | When | Certain |
+|---|---|---|
+| `deadlock`, `lock_timeout`, `serialization` | the database said so | yes |
+| `lock_outside_transaction` | an explicit row or `xact` lock on a query with a `queue_time` and no transaction: released at once | yes |
+| `session_advisory` | a session advisory lock: outlives the transaction on a pooled connection | yes |
+| `opposite_order` | two transactions of different processes take the same two resources in opposite order: rows (same SQL and params) or, weaker, tables | no |
+| `waited` | a lock query ended just after the end of a transaction that held the same resource in a conflicting mode and started before it | no |
+| `held_idle` | locks held while no SQL ran, 100 ms or more in one gap | yes |
+
+A wait is never claimed from a duration alone. `retry_of` links a transaction to the one
+that just failed with the same `begin` origin, process and repo.
+
+**For agents**: `Report.transactions/2` and MCP `page_transactions` (one page: `sort`
+`time | longest | idle`, `locks_only`, compact unless `verbose`), and
+`Report.lock_conflicts/1` and MCP `lock_conflicts` across every captured page, since the
+other side of a deadlock is usually another tab or user. `page_queries` rows carry `txn`
+and `lock`; `summary` and Markdown name the longest transaction and the findings.
+
+**In the tab** (T6b): sub-tabs Queries and Transactions in the Ecto tab.
+
+- A card per transaction: outcome, time held, callback, what was found, in words; and a
+  waterfall on the transaction's own time axis: a SQL lane where gaps are visible, then a
+  lane per lock, from its request (hatched while the query ran) to its release (solid).
+- A finding about two transactions draws both on one shared axis, so the crossing or the
+  wait can be seen. Other pages are read on demand (a button), never on every event.
+- Query rows link to their transaction (`txn #n`) and name their lock.
+- Never colour alone: mode and state are written. SVG with a text list of the same facts.
+- Harness: a Locks page when `PDT_POSTGRES_URL` is set (SQLite has no row locks), with a
+  held lock, a wait, opposite orders and a real deadlock. A screenshot in the README.
+
+New ADR 20 (transactions and locks); ADR 05, 08, 13, 14, 15 where they change. Tests: pure
+folds on built events; SQLite for grouping, rollback, nesting, parallel tasks; Postgres
+(`:postgres`) for every mode, a wait, a `NOWAIT` failure, a real deadlock and its retry.
+
+Open limits: foreign key and unique index locks, the row order of a multi row `FOR
+UPDATE`, savepoints, two dynamic repos of one module, locks taken in triggers or
+functions, and transactions of processes the toolbar does not track (a background job or
+another node can be the blocker: "not seen" is not "not blocked").
 
 ### T7: close each release
 
@@ -246,8 +297,8 @@ size of the assigns.
 ## Risks
 
 - **Hot path cost**: T4 adds one list per tracked query and one map read per
-  callback `:stop`; T6 one or two process dictionary operations and a check of at
-  most 400 bytes of SQL. All of it runs after attribution, so untracked processes
+  callback `:stop`; T6 a copy of at
+  most 200 bytes, only for SQL that was cut. All of it runs after attribution, so untracked processes
   pay nothing. T5 costs a traced LiveView a few µs per message and other
   processes nothing the probe could measure.
 - **Never raise**: T4 and T6 run inside the plugin's `catch`. A mistake there
