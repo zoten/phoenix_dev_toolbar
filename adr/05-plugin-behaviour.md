@@ -21,7 +21,8 @@ example: `examples/oban` (the jobs a page enqueued).
 
 **Plugin callbacks** (`use PhoenixDevToolbar.Plugin, id: :jobs, name: "Jobs"` defines
 `id/0`, `name/0` and a default `init/1`, and checks at compile time that the id is an
-atom other than the reserved `:client` and the name a string):
+atom other than the reserved `:client` and `:live_view_message`
+([ADR 19](./19-message-tracing.md)), and the name a string):
 
 | Callback | Runs in | Purpose |
 |---|---|---|

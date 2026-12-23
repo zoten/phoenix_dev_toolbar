@@ -111,6 +111,9 @@ navigation.
 
 ## Open limits
 
+- `handle_info/2` and `handle_async/3` have no telemetry, so the profiler does not
+  show them. The plugin's opt-in `trace_messages:` records them
+  ([ADR 19](./19-message-tracing.md)); the tab does not list those events yet.
 - `Debug.live_components/1` copies every component's full assigns into our task
   every poll, and `live_view_label/1` copies the host process dictionary: only
   while the Components sub-tab is shown and visible.

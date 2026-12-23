@@ -3,9 +3,25 @@ defmodule PhoenixDevToolbar.Plugins.LiveView do
   The LiveView tab ([ADR 07](https://github.com/zoten/phoenix_dev_toolbar/blob/main/adr/07-live-view-panel.md)): a profiler of every
   callback and render of the page's LiveViews and LiveComponents, the assigns and
   how they change, an event log (server and browser) and the component tree. Part
-  of `:defaults`. It takes no options.
+  of `:defaults`.
 
       config :phoenix_dev_toolbar, plugins: [:defaults]
+
+  ## Options
+
+    * `trace_messages:` (default `false`): times every `handle_info` and
+      `handle_async` of the pages' LiveViews, which have no telemetry
+      ([ADR 19](https://github.com/zoten/phoenix_dev_toolbar/blob/main/adr/19-message-tracing.md)).
+      Each records when it ran, how long it took, whether it crashed and the
+      message's tag only (an atom, a tuple's first atom, a broadcast's `event`),
+      never its content or the assigns. It needs OTP 27+ (a trace session of the
+      toolbar's own, never the global tracer): on OTP 26 one line is logged and
+      nothing changes. A traced LiveView pays a few microseconds per message. At
+      most 20 LiveViews are traced, and 50 messages a second of each recorded.
+
+          config :phoenix_dev_toolbar,
+            plugins: [:defaults, {PhoenixDevToolbar.Plugins.LiveView, trace_messages: true}]
+
 
   Leave it out with `{:exclude, PhoenixDevToolbar.Plugins.LiveView}`. Assigns are
   bounded and redacted (see the `redact:` option of the application config).
@@ -26,6 +42,8 @@ defmodule PhoenixDevToolbar.Plugins.LiveView do
 
   use PhoenixDevToolbar.Plugin, id: :live_view, name: "LiveView"
 
+  require Logger
+
   alias Phoenix.LiveView.Socket
   alias PhoenixDevToolbar.Collector
   alias PhoenixDevToolbar.Components
@@ -41,6 +59,21 @@ defmodule PhoenixDevToolbar.Plugins.LiveView do
   @id_inspect [limit: 5, printable_limit: 128]
   # The tasks in flight when the current `handle_event` started (ADR 02).
   @async_key {PhoenixDevToolbar.Plugins.LiveView, :async_running}
+
+  @impl PhoenixDevToolbar.Plugin
+  def init(opts),
+    do: {:ok, %{trace_messages: trace_messages(Keyword.get(opts, :trace_messages, false))}}
+
+  defp trace_messages(on?) when is_boolean(on?), do: on?
+
+  defp trace_messages(other) do
+    Logger.warning(
+      "[phoenix_dev_toolbar] trace_messages must be true or false, got: " <>
+        "#{inspect(other, limit: 5, printable_limit: 64)}: message tracing is off"
+    )
+
+    false
+  end
 
   @impl PhoenixDevToolbar.Plugin
   def telemetry_events(_config) do
@@ -158,16 +191,25 @@ defmodule PhoenixDevToolbar.Plugins.LiveView do
   defp async_data(_callback, _stage, _socket), do: %{}
 
   # No snapshot (attached mid callback) or a partial one: which tasks are new is
-  # unknown, so none is credited.
-  defp started(nil, _socket), do: %{async_running: [], async_pids: [], async_more: false}
+  # unknown, so none is credited. `async_refs` are the refs of `async_pids`, in
+  # the same order (ADR 19).
+  defp started(nil, _socket),
+    do: %{async_running: [], async_pids: [], async_refs: [], async_more: false}
 
   defp started({running, true}, _socket),
-    do: %{async_running: running, async_pids: [], async_more: true}
+    do: %{async_running: running, async_pids: [], async_refs: [], async_more: true}
 
   defp started({running, false}, socket) do
+    {pids, refs} =
+      socket
+      |> LiveViewCompat.async_tasks()
+      |> Enum.reject(fn {pid, _ref} -> pid in running end)
+      |> Enum.unzip()
+
     %{
       async_running: running,
-      async_pids: LiveViewCompat.async_pids(socket) -- running,
+      async_pids: pids,
+      async_refs: refs,
       async_more: LiveViewCompat.async_overflow?(socket)
     }
   end

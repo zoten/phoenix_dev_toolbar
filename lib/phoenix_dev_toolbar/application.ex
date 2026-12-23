@@ -117,7 +117,8 @@ defmodule PhoenixDevToolbar.Application do
       PhoenixDevToolbar.Notify,
       PhoenixDevToolbar.Suspender,
       PhoenixDevToolbar.Tracer,
-      PhoenixDevToolbar.TelemetryDiscovery
+      PhoenixDevToolbar.TelemetryDiscovery,
+      PhoenixDevToolbar.MessageTracer
     ]
 
   @doc false

@@ -30,6 +30,7 @@ defmodule DemoWeb.Router do
       live "/demo/nested", DemoWeb.NestedLive
       live "/demo/loaders", DemoWeb.LoaderLive
       live "/demo/interaction", DemoWeb.InteractionLive
+      live "/demo/messages", DemoWeb.MessageLive
     end
   end
 end

@@ -18,6 +18,7 @@ defmodule PhoenixDevToolbar.Tracker do
   alias PhoenixDevToolbar.Attribution
   alias PhoenixDevToolbar.Label
   alias PhoenixDevToolbar.LiveViewCompat
+  alias PhoenixDevToolbar.MessageTracer
   alias PhoenixDevToolbar.Notify
   alias PhoenixDevToolbar.Session
   alias PhoenixDevToolbar.Store
@@ -114,6 +115,7 @@ defmodule PhoenixDevToolbar.Tracker do
 
   defp adopt(info, sid) do
     Attribution.track(sid)
+    MessageTracer.watch(self(), sid)
     link(info.id, sid)
   end
 

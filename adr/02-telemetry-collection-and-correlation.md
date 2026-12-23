@@ -69,7 +69,8 @@ parent's sid, kept in the pdict as `:pdt_span`) at each LiveView callback bounda
 The collector attaches these events even when no plugin asks for them. A span is one
 callback, or the gap between two callbacks (where `handle_info/2` and `handle_async/3`
 run, which have no telemetry: consecutive ones share the gap's span when nothing renders
-between them, as LiveView emits `render` only when assigns changed). Nested spans split their parent: a render's components run in their own
+between them, as LiveView emits `render` only when assigns changed; the opt-in message
+trace of [ADR 19](./19-message-tracing.md) times each). Nested spans split their parent: a render's components run in their own
 spans, and the render's `:stop` lands in a later span than the queries before them.
 LiveView 1.2 also emits `render` for a component rendered on its own, 1.1 does not, so
 boundaries differ slightly between versions. Each edge costs a `Process.put` and an
@@ -113,8 +114,9 @@ like `Event.plugin`. A request without LiveView callbacks is one span.
   for any other shape (one warning per node), and `async_overflow?/1` whether there are
   more. At the `:start` of a `handle_event` (of a LiveView or a LiveComponent) both are
   kept in the process dictionary; its `:stop` callback event stores `async_running` (the
-  pids then), `async_pids` (the ones listed only now) and `async_more` (more than 20 at
-  either end). With more than 20 at `:start`, or without a snapshot (attached mid
+  pids then), `async_pids` (the ones listed only now), `async_refs` (their refs, in the
+  same order: the ones their `handle_async` is called with, [ADR 19](./19-message-tracing.md))
+  and `async_more` (more than 20 at either end). With more than 20 at `:start`, or without a snapshot (attached mid
   callback), `async_pids` is empty, since a new task cannot be told apart. The `:start`
   records nothing and `:exception` drops the snapshot. The `:stop` of `mount`,
   `handle_params` and a component's `update` stores `async_inflight`, the pids then (for
@@ -190,8 +192,9 @@ attaches host and library events under these same rules and attribution.
 
 ## Open limits
 
-- `handle_info/2` has no telemetry event: messages are seen only through the System
-  tab's opt-in trace of one process on OTP 27+ ([ADR 11](./11-system-tab.md)).
+- `handle_info/2` and `handle_async/3` have no telemetry event: without the opt-in
+  message trace on OTP 27+ ([ADR 19](./19-message-tracing.md)), messages are seen only
+  through the System tab's trace of one process ([ADR 11](./11-system-tab.md)).
 - Processes spawned without `$callers` (raw `spawn`, GenServers) are not attributed.
 - Components rendered within their LiveView's render are not timed apart, and on
   LiveView 1.1 component renders are never timed (no span).

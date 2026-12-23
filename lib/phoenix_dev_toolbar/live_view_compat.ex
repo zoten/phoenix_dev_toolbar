@@ -138,11 +138,18 @@ defmodule PhoenixDevToolbar.LiveViewCompat do
   LiveView. Any other shape gives `[]` and logs one warning per node.
   """
   @spec async_pids(Socket.t()) :: [pid()]
-  def async_pids(%Socket{private: %{live_async: %{} = async}}),
+  def async_pids(%Socket{} = socket), do: socket |> async_tasks() |> Enum.map(&elem(&1, 0))
+
+  @doc """
+  `async_pids/1` with each task's ref, the one its `handle_async` is called
+  with (ADR 19).
+  """
+  @spec async_tasks(Socket.t()) :: [{pid(), reference()}]
+  def async_tasks(%Socket{private: %{live_async: %{} = async}}),
     do: async |> :maps.iterator() |> :maps.next() |> take_async(@async_pids, [])
 
-  def async_pids(%Socket{private: %{live_async: _other}}), do: async_unavailable()
-  def async_pids(%Socket{}), do: []
+  def async_tasks(%Socket{private: %{live_async: _other}}), do: async_unavailable()
+  def async_tasks(%Socket{}), do: []
 
   @doc "Whether the socket holds more tasks than `async_pids/1` lists."
   @spec async_overflow?(Socket.t()) :: boolean()
@@ -179,13 +186,14 @@ defmodule PhoenixDevToolbar.LiveViewCompat do
   end
 
   # Walks the map entry by entry: a huge one never becomes a list.
-  defp take_async(:none, _left, pids), do: pids
-  defp take_async(_next, 0, pids), do: pids
+  defp take_async(:none, _left, tasks), do: tasks
+  defp take_async(_next, 0, tasks), do: tasks
 
-  defp take_async({_key, {_ref, pid, _kind}, iterator}, left, pids) when is_pid(pid),
-    do: take_async(:maps.next(iterator), left - 1, [pid | pids])
+  defp take_async({_key, {ref, pid, _kind}, iterator}, left, tasks)
+       when is_pid(pid) and is_reference(ref),
+       do: take_async(:maps.next(iterator), left - 1, [{pid, ref} | tasks])
 
-  defp take_async(_other, _left, _pids), do: async_unavailable()
+  defp take_async(_other, _left, _tasks), do: async_unavailable()
 
   defp async_unavailable do
     warn_once(@warned_async, "async tasks unavailable", "live_async")

@@ -14,6 +14,7 @@ defmodule PhoenixDevToolbar.Collector do
   alias PhoenixDevToolbar.Config
   alias PhoenixDevToolbar.Context
   alias PhoenixDevToolbar.Event
+  alias PhoenixDevToolbar.MessageTracer
   alias PhoenixDevToolbar.Notify
   alias PhoenixDevToolbar.Plugins
   alias PhoenixDevToolbar.Store
@@ -174,6 +175,7 @@ defmodule PhoenixDevToolbar.Collector do
     routes = handlers(attached)
     :persistent_term.put(@routes_key, routes)
     Enum.each(Map.keys(routes), &attach_event/1)
+    trace_messages(attached)
     # Names resolved again on the next page request (ADR 18).
     Plugins.Telemetry.reset_after_boot()
   end
@@ -236,6 +238,7 @@ defmodule PhoenixDevToolbar.Collector do
          {:ok, id, config, events} <- start(plugin, opts) do
       attached = List.keyreplace(attached, plugin, 0, {plugin, id, config, events, opts})
       store_attached(attached)
+      trace_messages(attached)
       reroute(handlers(attached))
     else
       :not_attached ->
@@ -275,6 +278,14 @@ defmodule PhoenixDevToolbar.Collector do
       @configs_key,
       Map.new(attached, fn {plugin, id, config, _events, _opts} -> {plugin, {id, config}} end)
     )
+  end
+
+  # The message tracer follows the attached LiveView plugin (ADR 19). Attaching
+  # again keeps its session, so the pages already traced stay traced.
+  defp trace_messages(attached) do
+    attached
+    |> Enum.any?(&match?({Plugins.LiveView, _id, %{trace_messages: true}, _events, _opts}, &1))
+    |> MessageTracer.configure()
   end
 
   defp handlers(attached) do
@@ -369,7 +380,12 @@ defmodule PhoenixDevToolbar.Collector do
 
   @doc "Detaches every toolbar handler; a later `refresh/1` finds nothing attached."
   @spec detach() :: :ok
-  def detach, do: locked(&do_detach/0)
+  def detach do
+    locked(fn ->
+      do_detach()
+      MessageTracer.configure(false)
+    end)
+  end
 
   defp do_detach do
     for %{id: {Collector, _event} = id} <- :telemetry.list_handlers([]) do
