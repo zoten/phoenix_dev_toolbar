@@ -167,14 +167,21 @@ size of the assigns.
   modules first: a pattern on an unloaded module matches nothing.
 - Flags `call`, `arity`, `return_to`, `monotonic_timestamp`, and a match spec that
   returns only the message's tag: an atom, a tuple's first atom, a broadcast's
-  `event` cut to 128 bytes on receipt, else `:other`. Never the arguments or
+  `event` when it is a binary (cut to 128 bytes on receipt), else `:other`. For
+  `handle_async`: the kind, the component module, the task's `ref`, and the key by the
+  same rule (the first key of an `assign_async` list). Never any other term: a struct
+  field or a key can hold anything. Never the arguments or
   `return_trace`: with a 100k item list in the assigns those cost 2.2 ms per
   message.
 - `tracker.ex` `adopt/2` (line 115) casts the pid, never a call. At most 20 pids,
   the oldest leaves. Each is monitored.
 - A call and its `return_to` make one event, stored under its own plugin id
   `:live_view_message` (reserved in `plugin.ex` line 151), so messages have their
-  own 500 cap and never push callbacks out.
+  own 500 cap and never push callbacks out. Times come from the trace's monotonic
+  timestamp, converted to the events' clock.
+- A process that dies inside a message leaves no `return_to`: on its `DOWN`, ask for
+  `:trace.delivered/2` first, then close what is still open as crashed (the `DOWN` can
+  overtake the last trace messages).
 - Limits: 50 events a second per pid, the rest only counted; a mailbox over
   10 000 stops tracing for this boot, with one log line. If a pattern matches no
   function, or on OTP 26, the option logs one line and today's inference stays.
@@ -185,8 +192,9 @@ size of the assigns.
   to the message whose interval holds its `at` and whose pid ran it (`pids`, T4).
   Those entries are `callback: :handle_info` or `:handle_async`, `inferred:
   false`, with `duration_us` and a new `message` field.
-- T4 gets better with it: a `handle_async` whose key this callback started moves
-  from `inferred` to `tasks`.
+- T4 gets better with it: the event stores the refs of the tasks it started, so a
+  `handle_async` with one of them moves from `inferred` to `tasks`, exactly. Message
+  events count as activity, so a `handle_info` without queries keeps the window open.
 - LiveView tab rows with `data-pdt-message` (ADR 14), profiler lines per message
   tag, `page_callbacks`, Markdown. Screenshot of the profiler.
 - Tests, tagged `:trace_sessions`: three messages give three entries with their
