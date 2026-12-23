@@ -8,6 +8,8 @@ defmodule PhoenixDevToolbar.LiveViewCompatTest do
   alias Phoenix.LiveView.Socket
   alias PhoenixDevToolbar.LiveViewCompat
 
+  require Phoenix.LiveView
+
   # Sockets are built through LiveView's public API, so these tests break when
   # the installed LiveView changes the internals LiveViewCompat reads.
   defp socket, do: %Socket{}
@@ -118,6 +120,51 @@ defmodule PhoenixDevToolbar.LiveViewCompatTest do
       assert log =~
                "[phoenix_dev_toolbar] push_event names unavailable: phoenix_live_view " <>
                  "#{Application.spec(:phoenix_live_view, :vsn)} changed socket.private.live_temp"
+    end
+  end
+
+  describe "async_pids/1" do
+    setup do
+      LiveViewCompat.reset_warnings()
+      on_exit(&LiveViewCompat.reset_warnings/0)
+    end
+
+    test "lists the pids of the tasks in flight, from a real start_async" do
+      socket = %Socket{transport_pid: self(), private: %{}}
+      release = make_ref()
+
+      socket =
+        Phoenix.LiveView.start_async(socket, :load, fn ->
+          receive do: (^release -> :ok)
+        end)
+
+      assert [pid] = LiveViewCompat.async_pids(socket)
+      assert is_pid(pid) and Process.alive?(pid)
+      Process.unlink(pid)
+      Process.exit(pid, :kill)
+    end
+
+    test "is empty without any task" do
+      assert LiveViewCompat.async_pids(%Socket{private: %{}}) == []
+      assert LiveViewCompat.async_pids(%Socket{private: %{live_async: %{}}}) == []
+    end
+
+    test "takes at most 20" do
+      async = Map.new(1..50, &{&1, {make_ref(), self(), :start}})
+
+      assert length(LiveViewCompat.async_pids(%Socket{private: %{live_async: async}})) == 20
+    end
+
+    test "a changed internal shape gives [] and warns once" do
+      log =
+        capture_log(fn ->
+          for async <- [:unexpected, %{load: :unexpected}, %{load: {make_ref(), :no_pid, :a}}] do
+            assert LiveViewCompat.async_pids(%Socket{private: %{live_async: async}}) == []
+          end
+        end)
+
+      assert [_one] = Regex.scan(~r/async tasks unavailable/, log)
+      assert log =~ "changed socket.private.live_async"
     end
   end
 

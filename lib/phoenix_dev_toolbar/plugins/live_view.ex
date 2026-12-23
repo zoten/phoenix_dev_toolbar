@@ -39,6 +39,10 @@ defmodule PhoenixDevToolbar.Plugins.LiveView do
   @name_bytes 128
   @params_bytes 2048
   @id_inspect [limit: 5, printable_limit: 128]
+  # The tasks in flight when the current `handle_event` started (ADR 02).
+  @async_key {PhoenixDevToolbar.Plugins.LiveView, :async_running}
+  # `LiveViewCompat.async_pids/1` lists no more: a full snapshot may miss some.
+  @async_pids 20
 
   @impl PhoenixDevToolbar.Plugin
   def telemetry_events(_config) do
@@ -52,7 +56,9 @@ defmodule PhoenixDevToolbar.Plugins.LiveView do
           stage <- [:stop, :exception],
           do: @lc ++ [callback, stage]
 
-    view ++ component ++ [@lv ++ [:render, :stop], @lv ++ [:render, :exception]]
+    starts = [@lv ++ [:handle_event, :start], @lc ++ [:handle_event, :start]]
+
+    starts ++ view ++ component ++ [@lv ++ [:render, :stop], @lv ++ [:render, :exception]]
   end
 
   @impl PhoenixDevToolbar.Plugin
@@ -89,6 +95,11 @@ defmodule PhoenixDevToolbar.Plugins.LiveView do
   # pdict: a `$callers` child is never the page's LiveView.
   def collect(_event, _payload, %Context{source: :caller}), do: :skip
 
+  # Not an event: the tasks already running are kept until the callback ends,
+  # so they are never credited to it.
+  def collect([:phoenix, _scope, :handle_event, :start], {_measurements, metadata}, _context),
+    do: snapshot(metadata)
+
   def collect(@lv ++ [:render, stage], {measurements, metadata}, _context),
     do: render(stage, measurements, metadata)
 
@@ -99,6 +110,13 @@ defmodule PhoenixDevToolbar.Plugins.LiveView do
     do: callback(callback, stage, metadata.component, measurements, metadata)
 
   ## Callbacks
+
+  defp snapshot(%{socket: %Socket{} = socket}) do
+    Process.put(@async_key, LiveViewCompat.async_pids(socket))
+    :skip
+  end
+
+  defp snapshot(_metadata), do: :skip
 
   defp callback(callback, stage, component, measurements, %{socket: %Socket{} = socket} = meta) do
     data =
@@ -120,9 +138,30 @@ defmodule PhoenixDevToolbar.Plugins.LiveView do
       }
       |> Map.merge(component_data(callback, component, socket, meta))
       |> Map.merge(outcome(stage, callback, socket, meta))
+      |> Map.merge(async_data(callback, stage, socket))
 
     {:record, Event.new(:live_view, :callback, data, duration: measurements[:duration])}
   end
+
+  defp async_data(:handle_event, :stop, socket),
+    do: started(Process.delete(@async_key), socket)
+
+  defp async_data(:handle_event, :exception, _socket) do
+    _ = Process.delete(@async_key)
+    %{}
+  end
+
+  defp async_data(_callback, _stage, _socket), do: %{}
+
+  # No snapshot (attached mid callback) or a full one: which tasks are new is
+  # unknown, so none is credited.
+  defp started(nil, _socket), do: %{async_running: [], async_pids: []}
+
+  defp started(running, _socket) when length(running) >= @async_pids,
+    do: %{async_running: running, async_pids: []}
+
+  defp started(running, socket),
+    do: %{async_running: running, async_pids: LiveViewCompat.async_pids(socket) -- running}
 
   defp params(callback, %{params: params}) when callback in [:handle_event, :handle_params],
     do: Truncate.preview(params, @params_bytes)

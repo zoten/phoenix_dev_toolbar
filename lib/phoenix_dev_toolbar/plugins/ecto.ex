@@ -61,6 +61,8 @@ defmodule PhoenixDevToolbar.Plugins.Ecto do
   @skip_names Enum.map(@skip_frames, &Atom.to_string/1)
   @times [:query_time, :queue_time, :decode_time, :idle_time, :total_time]
   @n_plus_one 5
+  # With `self()`, at most 5 pids per query.
+  @callers 4
 
   @impl PhoenixDevToolbar.Plugin
   def init(opts) do
@@ -274,6 +276,7 @@ defmodule PhoenixDevToolbar.Plugins.Ecto do
       times: times(measurements),
       stacktrace: Truncate.stacktrace(metadata[:stacktrace], [metadata[:repo] | @skip_frames]),
       caller?: source == :caller,
+      pids: [self() | callers(Process.get(:"$callers"), @callers)],
       initial_call: initial_call(source),
       # Raw params for EXPLAIN (ADR 08): never rendered.
       explain: Explain.capture(raw_sql, sql, metadata[:params])
@@ -281,6 +284,13 @@ defmodule PhoenixDevToolbar.Plugins.Ecto do
 
     {:record, Event.new(:ecto, :query, data, duration: total(measurements))}
   end
+
+  # The processes this one works for (ADR 02): a proper walk, bounded.
+  defp callers([pid | rest], left) when left > 0 and is_pid(pid),
+    do: [pid | callers(rest, left - 1)]
+
+  defp callers([_name | rest], left) when left > 0, do: callers(rest, left - 1)
+  defp callers(_end, _left), do: []
 
   # The function a Task or start_async child was started with (ADR 08): its
   # origin when the stacktrace has no app frame left. One pdict read, for
